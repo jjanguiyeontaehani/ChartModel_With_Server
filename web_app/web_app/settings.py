@@ -10,22 +10,48 @@ For the full list of settings and their values, see
 https://docs.djangoproject.com/en/5.2/ref/settings/
 """
 
+import os
+import sys
 from pathlib import Path
+
+from django.core.exceptions import ImproperlyConfigured
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
 
 
-# Quick-start development settings - unsuitable for production
-# See https://docs.djangoproject.com/en/5.2/howto/deployment/checklist/
+def _env_bool(name: str, default: bool = False) -> bool:
+    value = os.environ.get(name)
+    if value is None or value.strip() == '':
+        return default
+    return value.strip().lower() in ('1', 'true', 'yes', 'on')
 
-# SECURITY WARNING: keep the secret key used in production secret!
-SECRET_KEY = 'django-insecure-)dk3c6jg!1m*@ja4=jc=m0t+grz1if9%2murz(c(zpfar_!o4r'
 
-# SECURITY WARNING: don't run with debug turned on in production!
-DEBUG = True
+def _env_list(name: str) -> list[str]:
+    return [h.strip() for h in os.environ.get(name, '').split(',') if h.strip()]
 
-ALLOWED_HOSTS = []
+
+# Deployment-sensitive settings come from the environment (see web_app/.env.example).
+# SECURITY: the key that used to be hard-coded here was committed to git and must be treated as
+# leaked; never reuse it. Production must set DJANGO_SECRET_KEY.
+DEBUG = _env_bool('DJANGO_DEBUG', default=False)
+# `manage.py test` uses a throwaway DB; allow the dev fallbacks there so tests need no env setup.
+_RUNNING_TESTS = len(sys.argv) > 1 and sys.argv[1] == 'test'
+_ALLOW_DEV_DEFAULTS = DEBUG or _RUNNING_TESTS
+
+SECRET_KEY = os.environ.get('DJANGO_SECRET_KEY', '')
+if not SECRET_KEY:
+    if not _ALLOW_DEV_DEFAULTS:
+        raise ImproperlyConfigured(
+            "DJANGO_SECRET_KEY is not set. Set it in the environment (required when DJANGO_DEBUG is "
+            "off), or set DJANGO_DEBUG=1 for local development."
+        )
+    # Development/test-only fallback (DEBUG on or `manage.py test`). Not a secret.
+    SECRET_KEY = 'django-insecure-dev-only-key-do-not-use-in-production'
+
+ALLOWED_HOSTS = _env_list('DJANGO_ALLOWED_HOSTS')
+if DEBUG and not ALLOWED_HOSTS:
+    ALLOWED_HOSTS = ['localhost', '127.0.0.1', '[::1]']
 
 
 # Application definition
@@ -131,8 +157,11 @@ CELERY_RESULT_BACKEND = 'django-db'
 
 
 
-# Celery broker. Default = local RabbitMQ; override e.g. CELERY_BROKER_URL=redis://localhost:6379/0
-# (needs `pip install redis`). Results are stored in the Django DB (django-celery-results).
-import os  # noqa: E402
-
-CELERY_BROKER_URL = os.environ.get('CELERY_BROKER_URL', 'amqp://guest:guest@localhost:5672//')
+# Celery broker from CELERY_BROKER_URL (e.g. amqp://user:pass@host:5672// or redis://localhost:6379/0,
+# redis needs `pip install redis`). The local guest RabbitMQ default is used only with DEBUG / tests.
+# Results are stored in the Django DB (django-celery-results).
+CELERY_BROKER_URL = os.environ.get('CELERY_BROKER_URL', '')
+if not CELERY_BROKER_URL:
+    if not _ALLOW_DEV_DEFAULTS:
+        raise ImproperlyConfigured("CELERY_BROKER_URL is not set (required when DJANGO_DEBUG is off).")
+    CELERY_BROKER_URL = 'amqp://guest:guest@localhost:5672//'

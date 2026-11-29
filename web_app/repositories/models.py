@@ -3,16 +3,27 @@ from django.utils import timezone
 
 
 class ModelStatus(models.Model):
+    """One row per finished training run of a stock's model (newest ``last_trained`` = current).
+
+    ``skill_score`` is the test-split aggregate persistence skill score from ``model/evaluate.py``
+    (``1 - MSE_model / MSE_persistence`` on price ratios; > 0 beats "no change"), replacing the legacy
+    2%-relative-error "accuracy". ``metrics`` keeps a few extra test/validation numbers as JSON.
+    """
+    stock = models.ForeignKey('Stock', on_delete=models.CASCADE, null=True, blank=True)
     model_name = models.CharField(max_length=100)
-    last_trained = models.DateTimeField(auto_now=True)
-    accuracy = models.FloatField()
+    last_trained = models.DateTimeField(default=timezone.now)
+    skill_score = models.FloatField(null=True, blank=True)
+    metrics = models.JSONField(default=dict, blank=True)
+    model_path = models.CharField(max_length=500, blank=True, default='')
     status = models.CharField(max_length=50)
 
-    def __str__(self):
-        output = f"{self.model_name} - Last Trained: {self.last_trained} - Accuracy: {self.accuracy} - Status: {self.status}"
+    class Meta:
+        ordering = ['-last_trained']
 
-        return output
-    
+    def __str__(self):
+        skill = 'n/a' if self.skill_score is None else f"{self.skill_score:+.4f}"
+        return f"{self.model_name} - Last Trained: {self.last_trained} - Skill: {skill} - Status: {self.status}"
+
 
 class Stock(models.Model):
     symbol = models.CharField(max_length=10, unique=True)

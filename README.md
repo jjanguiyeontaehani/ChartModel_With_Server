@@ -2,7 +2,7 @@
 
 Decoder-only Transformer로 미국 주식의 **1시간봉 종가 변화(로그 수익률)** 를 예측하고, 결과를 Django 웹 대시보드에 보여주는 프로젝트입니다.
 
-> **상태 요약**: P0~P4 수정(학습 버그, 정상성 피처, 시간순 분할, 서빙 스키마) 이후 **실데이터로 학습한 적이 없습니다.** 합성 데이터 테스트만 통과한 상태이며, 예측 성능은 검증되지 않았습니다. 수정 이전의 `.pth` 체크포인트는 호환되지 않습니다(아래 "한계" 참고).
+> **상태 요약**: P0~P5와 2차 개선(R1 버그·보안, R2 학습 품질, R3 속도) 이후 **실데이터로 학습한 적이 없습니다.** 합성 데이터 테스트만 통과한 상태이며, 예측 성능은 검증되지 않았습니다. 수정 이전의 `.pth` 체크포인트는 호환되지 않습니다(아래 "한계" 참고).
 
 ## 데이터 흐름
 
@@ -68,8 +68,24 @@ python -m model.train --data data/raw/AAPL_1h_X.csv --config configs/example.tom
 ```
 
 - 설정 파일의 키는 `ModelConfig` 필드 이름이며, 오타(알 수 없는 키)는 오류입니다. 예시: `configs/example.toml`.
-- 파일 경로를 `--config` 대신 환경변수 `CHARTMODEL_CONFIG`로 줄 수 있습니다. **웹앱은 이 환경변수로 설정을 읽습니다.** (주의: 기본 `epoch`는 100이므로 웹앱의 요청 학습을 짧게 하려면 설정 파일로 줄이세요.)
+- 파일 경로를 `--config` 대신 환경변수 `CHARTMODEL_CONFIG`로 줄 수 있습니다. **웹앱은 이 환경변수로 설정을 읽습니다.** (주의: 기본 `epoch`는 최대 100이며 early stopping으로 보통 더 일찍 끝납니다. 더 짧게 하려면 설정 파일로 줄이세요.)
 - 테스트는 코드에서 작은 `ModelConfig`를 직접 만들어 쓰므로 기본값에 테스트용 값이 섞이지 않습니다.
+
+주요 기본값(데이터 규모 ~2-7k 학습 윈도에 맞춤, 모두 설정으로 변경 가능):
+
+| 항목 | 기본값 | 이유 |
+|---|---|---|
+| `dim_model` / `dim_ff` / `num_layers` / `num_heads` | 128 / 256 / 2 / 4 | 이전 512/1024/3층(~6.3M)은 샘플 수 대비 과대. 현재 약 0.3M 파라미터 |
+| `dropout` | 0.2 | 작고 노이즈 많은 데이터 |
+| `learning_rate` / `min_learning_rate` | 3e-4 / 1e-5 | 이전 1.5e-3은 작은 Transformer에 큼. 최저값은 cosine 끝 |
+| `lr_schedule`, `warmup_ratio` | `cosine`, 0.05 | optimizer step 단위 선형 warmup → cosine. `plateau`(val 목표 지표 기준), `constant`도 가능 |
+| `weight_decay` | 0.05 | AdamW. 가중치 행렬만 적용, norm·bias·embedding 제외 |
+| `grad_clip` | 1.0 | 유지 |
+| `early_stopping_patience` / `early_stopping_min_delta` | 10 / 0.0 | val 목표 지표가 10 epoch 개선 없으면 중단(0 = 끔) |
+| `num_seeds` / `walk_forward_folds` | 1 / 1 | 늘리면 seed·fold별 결과와 평균±표준편차를 로그에 기록 |
+| `amp` | false | bf16 autocast(CUDA용). 실학습 검증 전이라 기본 끔 |
+| `preload_to_device` | true | 데이터를 device 텐서로 한 번 올리고 인덱스로 윈도 슬라이싱. false면 torch DataLoader |
+| `debug_checks` | false | forward마다 NaN/Inf 검사(동기화 발생, 디버깅용) |
 
 ## 테스트
 
@@ -86,6 +102,9 @@ sh scripts/test.sh                       # POSIX (활성화된 환경 필요)
 ```
 
 - `tests/test_pipeline_smoke.py`: 합성 CSV → 전처리 → 학습 → 체크포인트 저장 → 로드 → 평가 → 예측 전체 경로.
+- `tests/test_training_quality.py`: early stopping·best 가중치 저장, warmup/cosine lr 값, weight decay 그룹, SDPA와 이전 attention의 수치 동일성, device 로더 = DataLoader, AMP 1 step, 다중 seed·walk-forward 집계.
+- Django 테스트: 차트 조회가 오늘 봉과 미래 예측 행을 포함하는지, `ModelStatus`(FK·`last_trained`·skill score), 환경변수 설정, 웹 학습 경로(`fit` 재사용).
+- `manage.py test`는 환경변수 없이도 실행됩니다(테스트 실행 시에만 개발용 기본 키·브로커 사용).
 - 느린 테스트는 `@pytest.mark.slow`로 표시하고 `-m "not slow"`로 제외할 수 있습니다(현재 해당 테스트 없음).
 
 ## 학습 / 평가 / 예측 (명령 예시)
@@ -106,9 +125,16 @@ python -m model.predict --ticker AAPL
 
 (위 명령은 문서용이며 이 저장소 정리 작업에서는 실행하지 않았습니다.)
 
+### 학습 방식
+
+- 학습 진입점은 `model.train.fit()` 하나이며 CLI(`model.train main`)와 웹앱(`services.controller.train_model`)이 같이 씁니다.
+- 매 epoch 끝에 **학습 목표와 같은 지표**(정규화 로그수익률 MSE, `evaluate_objective`)를 validation에서 계산합니다. 이 값이 가장 낮은 가중치를 보관하고, `early_stopping_patience` epoch 동안 개선이 없으면 멈춥니다.
+- 학습이 끝나면 best 가중치를 되돌린 뒤 **test를 정확히 한 번** 평가하고, best 모델을 체크포인트로 저장합니다.
+- `num_seeds > 1`이면 seed `seed, seed+1, ...`로, `walk_forward_folds > 1`이면 확장 창 fold(마지막 fold가 전체 데이터, 앞 fold는 test 크기만큼씩 뒤를 잘라 냄, 시간순 분할만 가능)로 반복합니다. 저장되는 체크포인트는 마지막 fold에서 val 목표 지표가 가장 낮은 seed입니다.
+
 ### 지표와 로그
 
-- 학습 종료 시와 `model.evaluate` 실행 시마다 `runs/metrics.jsonl`에 **한 줄(JSON) 추가**됩니다(경로는 `metrics_log_path`, `--log-path ""`로 끔). 기록: git 커밋, config, split, 체크포인트 경로, offset별 MSE/MAE/방향 정확도, 기준선 대비 skill score.
+- 학습 종료 시와 `model.evaluate` 실행 시마다 `runs/metrics.jsonl`에 **한 줄(JSON) 추가**됩니다(학습 기록의 `extra`에 `best_epoch`, `best_val_loss`, `epochs_run`, `stopped_early`; 다중 실행이면 `seed`, `fold`도). 다중 실행이면 마지막에 `record_type: "multi_run_summary"` 한 줄이 더 붙고, `aggregate`/`per_offset`의 각 지표가 `{mean, std, n}`입니다(경로는 `metrics_log_path`, `--log-path ""`로 끔). 기록: git 커밋, config, split, 체크포인트 경로, offset별 MSE/MAE/방향 정확도, 기준선 대비 skill score.
 - 기준선: persistence(변화 없음), drift, always-up, 다수 클래스. 의미 있는 모델이라면 persistence skill score가 0보다 커야 합니다.
 - TensorBoard 로그는 `logs/seed_<seed>/window_<window>/`(`--no-tensorboard`로 끔). `tensorboard --logdir logs`.
 - `runs/`, `logs/`, `data/raw/`, `model/trained/`는 git에서 제외됩니다.
@@ -118,17 +144,30 @@ python -m model.predict --ticker AAPL
 ```bash
 uv sync --extra web
 cd web_app
+export DJANGO_DEBUG=1               # 로컬 개발. PowerShell: $env:DJANGO_DEBUG = '1'
 python manage.py migrate            # web_app/db.sqlite3 생성 (git 미추적)
 python manage.py runserver          # 대시보드 http://127.0.0.1:8000/
 
-# 별도 터미널: 브로커가 떠 있어야 합니다 (기본 RabbitMQ amqp://guest:guest@localhost:5672//)
+# 별도 터미널: 브로커가 떠 있어야 합니다 (DEBUG일 때 기본 RabbitMQ amqp://guest:guest@localhost:5672//)
 #   다른 브로커는 환경변수 CELERY_BROKER_URL (예: redis://localhost:6379/0, redis 패키지 필요)
 celery -A web_app worker -l info -P solo    # Windows는 -P solo 권장
 ```
 
+**환경변수** (`web_app/.env.example` 참고, 실제 값은 커밋 금지. 이 프로젝트는 `.env` 파일을 자동으로 읽지 않습니다):
+
+| 변수 | 설명 |
+|---|---|
+| `DJANGO_SECRET_KEY` | 필수(DEBUG가 아니면 없을 때 시작 시 `ImproperlyConfigured`). DEBUG 또는 `manage.py test`에서만 개발용 기본 키 사용 |
+| `DJANGO_DEBUG` | `1/true/yes/on`이면 DEBUG. 기본은 꺼짐 |
+| `DJANGO_ALLOWED_HOSTS` | 쉼표로 구분한 호스트. DEBUG이고 비어 있으면 localhost만 허용 |
+| `CELERY_BROKER_URL` | DEBUG가 아니면 필수 |
+
+> **보안**: 예전에 `settings.py`에 하드코딩되어 커밋된 `SECRET_KEY`는 git 기록에 남아 있으므로 **유출된 것으로 간주**해야 합니다. 그 키를 쓴 배포가 있었다면 새 키로 교체하세요(세션·서명 토큰이 무효화됩니다).
+
 - 종목 학습 요청: `python manage.py shell` → `from services.tasks import train_on_request; train_on_request.delay('AAPL')` (학습 후 해당 종목만 `predict_for_symbol` 작업으로 예측).
 - 전 종목 예측 갱신: `update_models.delay()`. **주기 실행(Celery beat) 설정은 아직 없어** "매 시간 자동 갱신"은 구현되지 않았습니다.
-- 웹 화면에는 학습 요청 UI가 없고, 이미 DB에 있는 종목만 차트로 보여줍니다.
+- 웹 화면에는 학습 요청 UI가 없고, 이미 DB에 있는 종목만 차트로 보여줍니다. 차트 조회는 aware datetime 하한(현재 - `window_size`일)만 두고 **상한이 없어** 오늘 봉과 모든 미래 예측 행이 보입니다.
+- 학습이 끝나면 `ModelStatus`(종목 FK, `last_trained`, `skill_score` = test persistence skill score, `metrics` JSON, `model_path`)에 한 줄이 추가됩니다. 이전의 2% 오차 "accuracy"는 없앴습니다(migration `0005`, 기존 행은 `model_name`으로 종목에 연결).
 - 체크포인트 위치: `web_app/model/trained/<SYMBOL>_model.pth` (또는 `<SYMBOL>_model_<태그>.pth`, 수정 시각이 가장 최신인 것 사용).
 - **`web_app/db.sqlite3`는 더 이상 git에서 추적하지 않습니다.** 소유자 체크아웃(`C:/Users/never/GitHub/...`)에 이 브랜치를 merge하면 추적 해제된 파일이 작업 트리에서 삭제될 수 있으므로, **merge 전에 `db.sqlite3`를 반드시 백업**하세요(merge 후 복원 또는 `migrate`로 재생성).
 
@@ -141,6 +180,8 @@ celery -A web_app worker -l info -P solo    # Windows는 -P solo 권장
 - **체크포인트(format v2)**: 가중치 + config + 피처 목록 + 스케일러를 한 파일에 저장. 구형(state_dict만 있는) `.pth`는 `IncompatibleCheckpointError`로 거부됩니다.
 - **예측 저장**: 실제 봉과 예측 봉을 `(stock, time)` 유일 키로 같은 테이블에 저장(`is_predicted`, `horizon`, `model_version`). 새 예측은 그 종목의 이전 예측을 지우고 다시 쓰며, 실제 봉이 들어오면 예측을 덮어씁니다. 예측 시각은 `data/trading_calendar.py`(주말, NYSE 휴장, 조기 폐장)로 만듭니다.
 - **Celery**: `update_models`는 종목별 `try/except`로 실패를 격리하고 종목별 결과 dict를 반환합니다.
+- **Attention**: `F.scaled_dot_product_attention` 사용(마스크는 기존과 같이 True = 가림). 학습/추론은 마스크 없이 윈도 안에서 양방향입니다. 모든 key가 가려진 행은 이전 구현에서 NaN이었고, SDPA에서는 유한값이 나옵니다(현재 경로에서는 발생하지 않음).
+- **속도**: loss는 device 텐서로 누적해 epoch당 한 번만 `.item()`. 합성 데이터 CPU 측정(4 threads, 128/256/2층, window 100, 샘플 3788개): 학습 약 144 → 147 samples/s, 데이터 공급만 약 34만 → 32만 samples/s로 CPU에서는 차이가 거의 없습니다(행렬 연산이 지배적). GPU에서의 효과(동기화·H2D 복사 제거)는 측정하지 않았습니다.
 
 ## 한계 / 미검증 사항
 
@@ -148,5 +189,6 @@ celery -A web_app worker -l info -P solo    # Windows는 -P solo 권장
 - **구형 체크포인트 비호환**: git에 남아 있는 `web_app/model/trained/{AAPL,GOOGL}_model.pth`는 구형(v1) 형식이라 로더가 거부합니다. 재학습이 필요하며, 이 두 파일은 호환성 때문에 아직 추적 상태입니다(`.gitignore`의 신규 `*.pth` 무시 규칙은 이미 추적 중인 파일에 적용되지 않음).
 - 캘린더에 없는 임시 휴장, 장전/장후 거래는 반영하지 않습니다. 1시간봉 라벨은 정시로 내린 09:00~15:00 ET입니다.
 - 주기적(매시간) 예측 갱신, 웹 UI에서의 학습 요청, 학습의 별도 프로세스 분리는 미구현입니다.
+- 새 기본값(모델 크기, lr, weight decay, patience)은 데이터 규모로 정한 값이며 실데이터로 튜닝하지 않았습니다.
 - 기본 `epoch=100`과 기본 모델 크기는 실데이터에서 튜닝된 값이 아닙니다.
 - 의존성 락(`uv.lock`)은 torch CUDA 13.0 빌드를 가리킵니다.

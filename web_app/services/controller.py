@@ -5,7 +5,6 @@ import numpy as np
 import yfinance as yf
 import pandas as pd
 
-import random
 import os
 import sys
 
@@ -210,8 +209,13 @@ def retrieve_stock_data_from_yfinance(symbol, resolution, from_date, to_date):
     return data
 
 
-def retrieve_stock_data_from_db(symbol, from_date, to_date, resolution='1h'):
+def retrieve_stock_data_from_db(symbol, from_date=None, to_date=None, resolution='1h'):
     """Chart data: actual bars with display indicators, plus forecast rows flagged ``is_predicted``.
+
+    ``from_date``/``to_date`` are inclusive bounds; each may be ``None`` (open), an aware/naive
+    ``datetime``/``Timestamp`` or a string (naive values are UTC). Pass ``to_date=None`` for "up to the
+    newest row" so today's bars and ALL future forecast rows are included (a 'YYYY-MM-DD' upper bound
+    means today 00:00 UTC and silently drops them).
 
     Indicators are computed on actual bars only; forecast rows (close only; NULL high/low/volume) are
     appended afterwards, sorted by ``Date``.
@@ -221,10 +225,14 @@ def retrieve_stock_data_from_db(symbol, from_date, to_date, resolution='1h'):
     except Stock.DoesNotExist:
         return pd.DataFrame()
 
-    stock_data_qs = StockData.objects.filter(
-        stock=stock,
-        time__range=(from_date, to_date)
-    ).order_by('time')
+    from_dt = None if from_date is None else _as_utc_datetime(from_date)
+    to_dt = None if to_date is None else _as_utc_datetime(to_date)
+    stock_data_qs = StockData.objects.filter(stock=stock)
+    if from_dt is not None:
+        stock_data_qs = stock_data_qs.filter(time__gte=from_dt)
+    if to_dt is not None:
+        stock_data_qs = stock_data_qs.filter(time__lte=to_dt)
+    stock_data_qs = stock_data_qs.order_by('time')
 
     columns = ['time', 'open', 'high', 'low', 'close', 'volume', 'is_predicted']
     raw = pd.DataFrame(list(stock_data_qs.values(*columns)), columns=columns)
@@ -244,7 +252,7 @@ def retrieve_stock_data_from_db(symbol, from_date, to_date, resolution='1h'):
         df = add_technical_indicators(df)
         # No bfill (lookahead); see fetch_stock_data.
         df = set_data_index_and_format(df, resolution)
-        df = convert_data_to_dataframe(df, from_date, to_date, resolution)
+        df = convert_data_to_dataframe(df, from_dt, to_dt, resolution)
     else:
         df = pd.DataFrame(columns=['Date', 'open', 'high', 'low', 'close', 'volume'])
     df['is_predicted'] = False
@@ -264,22 +272,23 @@ def retrieve_stock_data_from_db(symbol, from_date, to_date, resolution='1h'):
 
 
 def retrieve_model_status_from_db(symbol):
-    stock = Stock.objects.get(symbol=symbol)
-    model_status_qs = stock.modelstatus_set.order_by('-last_trained')
-
-    if model_status_qs.exists():
-        model_status = model_status_qs.first()
-        return {
-            'is_trained': model_status.is_trained,
-            'last_trained': model_status.last_trained,
-            'model_path': model_status.model_path
-        }
-    else:
+    """Newest training status of ``symbol``'s model (``ModelStatus`` via its Stock FK)."""
+    status = ModelStatus.objects.filter(stock__symbol=symbol).order_by('-last_trained', '-id').first()
+    if status is None:
         return {
             'is_trained': False,
             'last_trained': None,
-            'model_path': None
+            'skill_score': None,
+            'model_path': None,
+            'status': None,
         }
+    return {
+        'is_trained': status.status == 'Trained',
+        'last_trained': status.last_trained,
+        'skill_score': status.skill_score,
+        'model_path': status.model_path or None,
+        'status': status.status,
+    }
 
 
 def retrieve_stock_list_from_db():
@@ -288,62 +297,65 @@ def retrieve_stock_list_from_db():
     return stock_list
 
 
-def train_model(train_file_paths, model_save_path, config: ModelConfig, pre_split: bool = False):
-    from model.train import train_model, load_data, get_preprocessor
-    from model.transformer import TransformerModel
+def train_model(train_file_paths, model_save_path, config: ModelConfig, pre_split: bool = False,
+                symbol: str | None = None):
+    """Request training for the web app: the same ``model.train.fit`` as the CLI (best-validation
+    checkpoint, early stopping, seeds/walk-forward folds from ``config``), then a ``ModelStatus`` row
+    with the saved model's test persistence skill score. Returns the ``ModelStatus``."""
+    from model.train import fit
     from torch.utils.tensorboard import SummaryWriter
 
-    symbol = train_file_paths[0].split('/')[-1].split('_')[0]
+    symbol = symbol or os.path.basename(str(train_file_paths[0])).split('_')[0]
 
-    writer = SummaryWriter(
-        log_dir="logs/seed_" +
-        str(config.seed) +
-        "/symbol_" + symbol
-    )
+    def writer_factory(seed, fold):
+        suffix = f"/fold_{fold}" if int(config.walk_forward_folds) > 1 else ''
+        return SummaryWriter(log_dir=f"logs/seed_{seed}/symbol_{symbol}{suffix}")
 
-    if config.seed:
-        setSeed(config.seed)
-
-    train_dataloader, validation_dataloader, test_dataloader = load_data(
-        paths=train_file_paths,
-        config=config,
-        pre_split=pre_split,
-    )
-
-    model = TransformerModel(config)
-    model.to(config.device)
-    model.train()
-    effective_split_mode = 'chronological' if pre_split else config.split_mode
-    trained_model, test_accuracy = train_model(
-        model,
-        train_dataloader,
-        validation_dataloader,
-        test_dataloader,
+    result = fit(
+        train_file_paths,
         config,
-        writer,
-        split_mode=effective_split_mode,
         checkpoint_path=model_save_path,
+        pre_split=pre_split,
+        split_mode='chronological' if pre_split else config.split_mode,
+        writer_factory=writer_factory,
     )
+    selected = result['selected']
+    test_agg = selected['test_metrics']['aggregate']
+    metrics = {
+        'best_epoch': selected['best_epoch'],
+        'best_val_loss': selected['best_val_loss'],
+        'epochs_run': selected['epochs_run'],
+        'stopped_early': selected['stopped_early'],
+        'seed': selected['seed'],
+        'fold': selected['fold'],
+        'test_mse': test_agg.get('mse'),
+        'test_directional_accuracy': test_agg.get('directional_accuracy'),
+        'test_drift_skill_score': test_agg.get('drift_skill_score'),
+    }
+    summary = result.get('summary')
+    if summary and summary['aggregate'].get('persistence_skill_score'):
+        metrics['persistence_skill_score_mean'] = summary['aggregate']['persistence_skill_score']['mean']
+        metrics['persistence_skill_score_std'] = summary['aggregate']['persistence_skill_score']['std']
+        metrics['n_runs'] = summary['n_runs']
 
-    # self-describing checkpoint: weights + config + feature list + train-only scaler
-    save_checkpoint(model_save_path, trained_model, config, get_preprocessor(train_dataloader))
-
-    writer.close()
-
-    model_status = ModelStatus(
+    stock, _ = Stock.objects.get_or_create(symbol=symbol)
+    return ModelStatus.objects.create(
+        stock=stock,
         model_name=symbol,
-        last_trained=pd.Timestamp.now(),
-        accuracy=test_accuracy,
-        status="Trained"
+        last_trained=timezone.now(),
+        skill_score=test_agg.get('persistence_skill_score'),
+        metrics=_json_safe_metrics(metrics),
+        model_path=str(model_save_path),
+        status='Trained',
     )
-    model_status.save()
 
 
-
-def setSeed(seed):
-    random.seed(seed)
-    np.random.seed(seed)
-    torch.manual_seed(seed)
-    torch.cuda.manual_seed_all(seed)
-    torch.backends.cudnn.deterministic = True
-    torch.backends.cudnn.benchmark = False
+def _json_safe_metrics(values: dict) -> dict:
+    out = {}
+    for k, v in values.items():
+        if isinstance(v, (bool, int, str)) or v is None:
+            out[k] = v
+        else:
+            fv = float(v)
+            out[k] = fv if np.isfinite(fv) else None
+    return out

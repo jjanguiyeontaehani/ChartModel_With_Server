@@ -27,6 +27,7 @@
     <div class="chart-container">
     </div>
 
+    {{ chart_data|json_script:"chart-data" }}
     <script>
         function createChartConfig(symbol, rawChartData) {
 
@@ -149,15 +150,11 @@
 
         }
 
-        {% for symbol in trained_models %}
-        (function () {
-            const symbol = '{{ symbol }}';
-            const dataJson = '{{ chart_data|get_item:symbol|safe }}';
-
-            const rawChartData = JSON.parse(dataJson);
-            const config = createChartConfig(symbol, rawChartData);
-        })();
-        {% endfor %}
+        // Data is embedded with json_script (escaped, no |safe inside a JS string literal).
+        const allChartData = JSON.parse(document.getElementById('chart-data').textContent);
+        for (const [symbol, rawChartData] of Object.entries(allChartData)) {
+            createChartConfig(symbol, rawChartData);
+        }
     </script>
 
 </body>

@@ -157,7 +157,7 @@ def train_on_request(symbol):
     os.makedirs(MODEL_DIR, exist_ok=True)
     model_save_path = os.path.join(MODEL_DIR, f'{symbol}_model.pth')
 
-    train_model([data_path], model_save_path, config, pre_split=False)
+    train_model([data_path], model_save_path, config, pre_split=False, symbol=symbol)
 
     # Async follow-up: forecast only the symbol just trained (see module docstring).
     predict_for_symbol.delay(symbol)

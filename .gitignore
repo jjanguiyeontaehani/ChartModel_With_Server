@@ -28,3 +28,8 @@ web_app/db.sqlite3
 # The two legacy v1 files AAPL_model.pth / GOOGL_model.pth stay tracked for now (incompatible with
 # the v2 checkpoint loader; retrain to replace) - ignore rules do not affect already-tracked files.
 web_app/model/trained/*.pth
+
+# Local environment files (secrets); see web_app/.env.example
+.env
+*.env
+!.env.example

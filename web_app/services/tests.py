@@ -306,3 +306,46 @@ class UpdateModelsTests(TestCase):
         self.assertEqual(result['status'], 'ok')
         self.assertEqual(StockData.objects.filter(stock__symbol='BBB', is_predicted=True).count(),
                          max(self.cfg.future_offset))
+
+
+class WebTrainingPathTests(TestCase):
+    """controller.train_model reuses model.train.fit (best checkpoint + early stopping) on tiny
+    synthetic data and records the test persistence skill score in ModelStatus."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
+        cwd = os.getcwd()
+        os.chdir(self.dir)  # data/preprocessed and logs/ go to the temp dir
+        self.addCleanup(os.chdir, cwd)
+
+    def test_train_model_uses_fit_and_stores_skill_score(self):
+        from repositories.models import ModelStatus
+        from model.checkpoint import load_checkpoint
+        from model import train as train_mod
+
+        csv = os.path.join(self.dir, 'ZZZ_1h_x.csv')
+        bars = synthetic_bars(500, seed=3)
+        bars['Date'] = pd.to_datetime(bars['Date']).dt.strftime('%Y-%m-%d %H:%M:%S')
+        bars.to_csv(csv, index=False)
+        cfg = tiny_config(epoch=3, early_stopping_patience=1, future_offset=[1, 3], seed=4)
+        ckpt = os.path.join(self.dir, 'ZZZ_model.pth')
+
+        with mock.patch.object(train_mod, 'fit', wraps=train_mod.fit) as fit:
+            status = controller.train_model([csv], ckpt, cfg, symbol='ZZZ')
+        fit.assert_called_once()
+        self.assertTrue(os.path.exists(ckpt))
+        _, ckpt_cfg, _ = load_checkpoint(ckpt, device='cpu')
+        self.assertEqual(ckpt_cfg.future_offset, [1, 3])
+
+        status.refresh_from_db()
+        self.assertEqual(status.stock.symbol, 'ZZZ')
+        self.assertEqual(status.status, 'Trained')
+        self.assertEqual(status.model_path, ckpt)
+        self.assertIsNotNone(status.skill_score)
+        self.assertGreaterEqual(status.metrics['best_epoch'], 1)
+        self.assertLessEqual(status.metrics['epochs_run'], 3)
+        self.assertEqual(ModelStatus.objects.count(), 1)
+        info = controller.retrieve_model_status_from_db('ZZZ')
+        self.assertTrue(info['is_trained'])
+        self.assertAlmostEqual(info['skill_score'], status.skill_score)

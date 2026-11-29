@@ -1,3 +1,4 @@
+import numpy as np
 import pandas as pd
 from collections import namedtuple
 import glob
@@ -69,6 +70,24 @@ def set_df_index_and_format(df, resolution):
 
     return df
 
+def _bound_like(value, index):
+    """Bound -> Timestamp comparable with ``index`` (naive values are UTC)."""
+    ts = pd.Timestamp(value)
+    if getattr(index, 'tz', None) is not None:
+        return ts.tz_localize('UTC') if ts.tzinfo is None else ts
+    return ts.tz_convert('UTC').tz_localize(None) if ts.tzinfo is not None else ts
+
+
+def _filter_index_range(df, from_date, to_date):
+    """Inclusive ``[from_date, to_date]`` filter on a DatetimeIndex; ``None`` = open bound."""
+    mask = np.ones(len(df), dtype=bool)
+    if from_date is not None:
+        mask &= np.asarray(df.index >= _bound_like(from_date, df.index))
+    if to_date is not None:
+        mask &= np.asarray(df.index <= _bound_like(to_date, df.index))
+    return df[mask]
+
+
 def convert_data_to_dataframe(data, from_date, to_date, resolution):
     data = data[['Date', 'Open', 'High', 'Low', 'Close', 'Volume',
                 'MACD', 'Signal_Line', 'MACD_Hist',
@@ -81,10 +100,9 @@ def convert_data_to_dataframe(data, from_date, to_date, resolution):
                     'upper_band', 'lower_band', 'bollinger_width',
                     'rsi']
     df = pd.DataFrame(data)
-    print(df.head())
     df['Date'] = pd.to_datetime(df['Date'])
     df.set_index('Date', inplace=True)
-    df = df[(df.index >= from_date) & (df.index <= to_date)]
+    df = _filter_index_range(df, from_date, to_date)
     df = df[['open', 'high', 'low', 'close', 'volume',
                 'macd', 'signal_line', 'macd_hist',
                 'sma_10', 'sma_20', 'sma_50',
