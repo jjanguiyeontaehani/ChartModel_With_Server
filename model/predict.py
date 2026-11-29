@@ -18,7 +18,16 @@ from data.fetch_data import fetch_data
 
 
 def load_model(model, model_path):
-    model.load_state_dict(torch.load(model_path))
+    state_dict = torch.load(model_path)
+    # Checkpoints saved before the layer-sharing fix store one shared layer under "layer.*".
+    # The current model has independent layers ("layers.{i}.*") and fixed RoPE/optimizer
+    # steps, so those old checkpoints are incompatible and must be retrained.
+    if any(k.startswith('layer.') for k in state_dict):
+        raise RuntimeError(
+            f"Incompatible legacy checkpoint: {model_path} uses the old shared-layer format "
+            "('layer.*' keys). Retrain the model with the current code."
+        )
+    model.load_state_dict(state_dict)
     model.eval()
     return model
 

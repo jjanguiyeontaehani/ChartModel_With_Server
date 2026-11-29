@@ -128,6 +128,41 @@ def load_data(paths, config):
     train_dl, valid_dl, test_dl = dataloaders
     return train_dl, valid_dl, test_dl
 
+def train_one_epoch(model, train_dataloader, optimizer, freqs_cis, config):
+    """One pass over train_dataloader with one optimizer step per batch. Returns mean batch loss."""
+    model.train()
+    epoch_loss = 0.0
+    batch_count = 0
+
+    for batch in train_dataloader:
+        input = batch['input'].to(config.device, dtype=torch.float32)
+        labels = batch['labels']
+        labels['price'] = labels['price'].to(config.device, dtype=torch.float32)
+
+        # attention_mask is intentionally not passed (bidirectional attention inside the window):
+        # - every sample is exactly window_size long, so pad_sequence never pads and the padding
+        #   part of the mask is all False;
+        # - the window holds only past bars and the targets are strictly after the window, so
+        #   attending to "later" bars inside the window is not a future leak;
+        # - validate_model and predict.py also run without a mask, so adding a causal mask here
+        #   only would create a train/inference mismatch.
+        optimizer.zero_grad()
+        out_prices = model(input, freqs_cis=freqs_cis)
+        loss = F.mse_loss(
+            out_prices.view(-1),
+            labels['price'].view(-1),
+            reduction='mean'
+        )
+
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+        optimizer.step()
+
+        epoch_loss += loss.item()
+        batch_count += 1
+
+    return epoch_loss / max(batch_count, 1)
+
 def train_model(model, train_dataloader, validation_dataloader, test_dataloader, config, writer=None):
     startTime = time.time()
     avg_loss = 0.0
@@ -142,32 +177,8 @@ def train_model(model, train_dataloader, validation_dataloader, test_dataloader,
 
     for epoch in range(config.epoch):
         epochStartTime = time.time()
-        epoch_loss = 0.0
-        batch_count = 0
 
-        for i, batch in enumerate(train_dataloader):
-            input = batch['input'].to(config.device, dtype=torch.float32)
-            labels = batch['labels']
-            labels['price'] = labels['price'].to(config.device, dtype=torch.float32)
-            attention_mask = batch['attention_mask'].to(config.device, dtype=torch.bool)
-
-            # outputs = model(input, freqs_cis=freqs_cis, attention_mask=attention_mask)
-            out_prices = model(input, freqs_cis=freqs_cis)
-            loss = F.mse_loss(
-                out_prices.view(-1),
-                labels['price'].view(-1),
-                reduction='mean'
-            )
-
-            loss.backward()
-            epoch_loss += loss.item()
-            batch_count += 1
-
-        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
-        optimizer.step()
-        optimizer.zero_grad()
-
-        avg_loss = epoch_loss / batch_count
+        avg_loss = train_one_epoch(model, train_dataloader, optimizer, freqs_cis, config)
         trainLossHistory.append(avg_loss)
 
         val_loss, val_acc, val_acc_ud, val_accuracies, error_ratios, error_trends = validate_model(model, validation_dataloader, freqs_cis, config)

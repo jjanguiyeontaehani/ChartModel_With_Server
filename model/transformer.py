@@ -26,9 +26,20 @@ def precompute_freqs_cis(max_len: int, dim_head: int, device: str = 'cpu') -> to
     return freqs_cis
 
 def apply_rotary_emb(x: torch.Tensor, freqs_cis: torch.Tensor) -> torch.Tensor:
-    batch_size, seq_len, num_heads, dim_head = x.size()
+    """Apply RoPE along the time axis.
 
-    freqs_cis_reshaped = freqs_cis[:, :seq_len, :].unsqueeze(2).expand(-1, -1, num_heads, -1)
+    x: (batch, num_heads, seq_len, dim_head) -- MultiHeadAttention calls this after
+       transpose(1, 2), so the time axis is dim 2 (not dim 1).
+    freqs_cis: complex tensor from precompute_freqs_cis, shape (1, max_len, dim_head // 2)
+       (a plain (max_len, dim_head // 2) tensor is accepted too).
+    """
+    batch_size, num_heads, seq_len, dim_head = x.size()
+
+    freqs_cis = freqs_cis.reshape(-1, freqs_cis.size(-1))
+    assert freqs_cis.size(0) >= seq_len, f"freqs_cis covers {freqs_cis.size(0)} positions, need {seq_len}"
+    assert freqs_cis.size(1) == dim_head // 2, "freqs_cis last dim must be dim_head // 2"
+    # (seq_len, dim_head//2) -> (1, 1, seq_len, dim_head//2): broadcast over batch and heads
+    freqs_cis_reshaped = freqs_cis[:seq_len].view(1, 1, seq_len, dim_head // 2)
 
     real = x[..., :dim_head // 2]
     imag = x[..., dim_head // 2:]
@@ -144,7 +155,10 @@ class TransformerModel(nn.Module):
 
         self.embedding_dropout = nn.Dropout(config.dropout)
 
-        self.layer = TransformerLayer(config)
+        # num_layers independent layers (previously one shared layer was applied num_layers times).
+        # NOTE: state_dict keys are now "layers.{i}.*" instead of "layer.*"; checkpoints saved
+        # before this change are incompatible (see model/predict.py load_model).
+        self.layers = nn.ModuleList([TransformerLayer(config) for _ in range(config.num_layers)])
 
         self.norm = RMSNorm(config.dim_model, eps=1e-6)
         self.output_projection = nn.Linear(config.dim_model, max(config.future_offset))
@@ -168,8 +182,8 @@ class TransformerModel(nn.Module):
 
         x = self.embedding_dropout(x)
 
-        for i in range(self.layer_count):
-            x = self.layer(x, freqs_cis=freqs_cis, mask=attention_mask)
+        for layer in self.layers:
+            x = layer(x, freqs_cis=freqs_cis, mask=attention_mask)
 
         x = self.norm(x)
         last_hidden = x[:, -1, :]
