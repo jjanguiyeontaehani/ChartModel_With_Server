@@ -13,8 +13,6 @@ from model.checkpoint import load_checkpoint
 from model.predict import predict_prices
 
 def add_technical_indicators(data):
-    # data['Volume'] = z_score_normalization(data['Volume'])
-
     data['MACD'], data['Signal_Line'] = calculate_macd(data)
     data['MACD_Hist'] = data['MACD'] - data['Signal_Line']
 

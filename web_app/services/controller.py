@@ -17,7 +17,7 @@ from repositories.models import Stock, StockData, ModelStatus
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
-from model.config.config import ModelConfig
+from model.config.config import ModelConfig, load_config
 from model.checkpoint import save_checkpoint
 from data.features import required_history_bars
 
@@ -70,7 +70,7 @@ def retained_actual_bars(config: ModelConfig | None = None, visible_amount: int 
     At least ``required_history_bars(config)`` (warm-up + window + margin, derived from the model
     config) so the next prediction always has a full window, and at least ``visible_amount`` (chart).
     """
-    config = config or ModelConfig()
+    config = config or load_config()
     return max(int(visible_amount or 0), required_history_bars(config))
 
 

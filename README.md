@@ -1,132 +1,152 @@
-# 미션 주제
+# ChartModel With Server
 
-### Decoder-only Transformer 기반 주가 예측 모델과 사용자 요청 주가 실시간 예측 웹 구현 챌린지
+Decoder-only Transformer로 미국 주식의 **1시간봉 종가 변화(로그 수익률)** 를 예측하고, 결과를 Django 웹 대시보드에 보여주는 프로젝트입니다.
 
-# 도전 목표
+> **상태 요약**: P0~P4 수정(학습 버그, 정상성 피처, 시간순 분할, 서빙 스키마) 이후 **실데이터로 학습한 적이 없습니다.** 합성 데이터 테스트만 통과한 상태이며, 예측 성능은 검증되지 않았습니다. 수정 이전의 `.pth` 체크포인트는 호환되지 않습니다(아래 "한계" 참고).
 
-1. PyTorch를 활용한 Decoder-only Transformer 기반 매 시간의 종가 예측 모델 개발
-2. Django 웹 프레임워크를 사용한 사용자 요청 주식 학습 및 실시간 예측 웹 애플리케이션 구축
+## 데이터 흐름
 
-
-# 기술 스택
-### 모델 개발 및 데이터 처리
-- Python
-- PyTorch
-- Pandas
-- Numpy
-### 웹 애플리케이션 개발
-- Django
-
-
-# 프로젝트 구조
-- [X] model: Decoder-only Transformer 모델
-    - [X] config: 각종 설정 파일
-    - [X] pretrained: 사전 학습된 모델 가중치
-    - [X] transformer.py: Transformer 모델 구현
-    - [X] train.py: 모델 학습 스크립트
-    - [X] predict.py: 모델 예측 스크립트 (최신 window로 미래 종가 예측)
-    - [X] evaluate.py: 시간순 분할, 기준선(persistence/drift), offset별 지표, JSONL 로그
-    - [X] checkpoint.py: 가중치 + config + 피처 목록 + 스케일러를 함께 저장/로드
-- [X] data: 주가 데이터셋 및 전처리 스크립트
-    - [X] raw: 원본 주가 데이터
-    - [X] processed: 전처리된 주가 데이터
-    - [X] features.py: 학습/평가/예측/웹앱 공용 전처리 (지표, 피처, 타깃, 스케일러, 필요 이력 bar 수)
-    - [X] trading_calendar.py: 미국 주식 정규장 캘린더 (주말/NYSE 휴장일/조기 폐장, 다음 1h bar 시각)
-    - [X] preprocess.py: 데이터 전처리 스크립트
-    - [X] fetch_data.py: 주가 데이터 수집 스크립트
-- [ ] web_app: Django 웹 애플리케이션
-    - [ ] domain: 비즈니스 로직 앱
-        - [ ] services.py: 비즈니스 로직 서비스
-            - [X] add_technical_indicators(): 기술적 지표 추가 함수
-            - [X] predict_price(): 실시간 종가 예측 함수
-    - [ ] services: 공통 서비스 앱
-        - [ ] controllers.py: 컨트롤러 로직
-            - [X] train_model(): 모델 학습 함수
-            - [ ] schedule_model_update(): 모델 업데이트 스케줄링 함수
-            - [ ] handle_user_request(): 사용자 요청 처리 함수
-            - [ ] send_response(): 응답 전송 함수
-        - [ ] tasks.py: 주기적 작업 정의
-            - [X] update_models(): 매 시간 전 종목 예측 갱신 (종목별 실패 격리)
-            - [X] predict_for_symbol(): 한 종목 예측 갱신 작업
-            - [X] train_on_request(): 사용자 요청 시 모델 학습 후 predict_for_symbol 비동기 호출
-    - [ ] view: 메인 페이지 앱
-        - [ ] templates: HTML 템플릿
-            - [ ] index.html: 메인 페이지 템플릿
-        - [X] views.py: 뷰 로직
-        - [ ] urls.py: URL 라우팅
-    - [ ] repositories: 주가 요청 처리 백엔드 앱
-        - [ ] models.py: 데이터베이스
-            - [X] modelStatus: 모델 상태 저장
-            - [X] stock: 주가 모델 목록
-            - [X] stockData: 주가 데이터 저장
-            - [ ] celery: Celery 작업 관리
-- [ ] requirements.txt: 프로젝트 의존성 목록
-- [ ] README.md: 프로젝트 설명 문서
-- main.py: 프로젝트 진입점
-
-
-# 데이터 파이프라인 (입력 / 타깃)
-- **공용 전처리**: 학습, 평가, 예측, 웹앱 모두 `data/features.py`의 `build_feature_frame()`을 거칩니다. 입력 DataFrame의 열 이름(대소문자)이나 순서, high/low·지표 열 포함 여부와 무관하게 출력 열 순서는 항상 `ModelConfig.feature_cols`입니다.
-- **정상(stationary) 입력**: 원 가격 대신 로그 수익률과 비율 피처를 씁니다. 예: `log(close/prev_close)`, `open/close-1`, `sma_k/close-1`, `band/close-1`, `bollinger_width/close`, `rsi/100-0.5`, `macd/close`, 로그 거래량 rolling z-score. 피처 목록은 `ModelConfig.feature_cols`에서 바꿀 수 있습니다.
-- **warm-up 처리**: 지표는 OHLCV에서 다시 계산하고, 앞쪽 warm-up 행(기본 49개, `sma_50` 기준)은 bfill하지 않고 버립니다. 버린 뒤에 train/val/test를 시간순으로 나눕니다.
-- **스케일러**: 피처별 z-score를 train 구간 행에만 맞춥니다(모든 학습 종목을 합친 전역 스케일러). val/test 통계는 쓰지 않습니다.
-- **타깃**: offset k(1..max(future_offset))마다 `log(close_{t+k}/close_t)`를 train 구간의 horizon별 표준편차로 나눈 값입니다. 평균은 빼지 않으므로 0이 곧 "변화 없음(persistence)"입니다. 출력층은 exp/clamp 없는 선형층이고, 평가 지표는 가격 비율 `exp(out*std)`로 되돌려 계산합니다.
-- **체크포인트**: `model/checkpoint.py`가 가중치, config, 피처 목록, 스케일러를 한 파일에 저장합니다. 이전 형식(state_dict만 있는 `.pth`)은 명확한 오류와 함께 거부되므로 다시 학습해야 합니다.
-- **테스트**: `tests/`는 합성 데이터와 CPU만 씁니다(실데이터 학습 없음).
-
-# 서빙 경로 (예측 저장 / Celery)
-- **예측 행 스키마** (`repositories.models.StockData`): 실제 bar와 예측 bar를 같은 테이블에 `(stock, time)` 유일 키로 저장합니다. 예측 행은 `is_predicted=True`, `close`(예측 종가), `open`(예측 시작 시점의 마지막 실제 종가), `horizon`(k번째 미래 bar), `model_version`(`파일명@수정시각`), `created_at`을 갖고 `high/low/volume`은 NULL입니다.
-- **교체 규칙** (`services.controller.save_stock_data_to_db`): 새 예측은 그 종목의 이전 예측 행을 모두 지우고 다시 씁니다(중복 없음). 같은 시각에 실제 bar가 들어오면 실제 bar가 예측을 덮어쓰고, 예측은 실제 bar를 덮어쓰지 않습니다.
-- **예측 시각**: offset k는 "k번째 미래 거래 bar"입니다. `data/trading_calendar.py`가 주말, NYSE 휴장일(규칙 기반 + 임시 휴장 목록), 13:00 조기 폐장을 반영해 시각을 만듭니다. yfinance 1h bar(09:30, 10:30, ... ET 시작, UTC)를 웹앱이 정시로 내림하므로 라벨은 09:00~15:00 ET입니다. 목록에 없는 임시 휴장, 장전/장후 거래는 반영하지 않습니다.
-- **조회/보관 bar 수**: 예측 입력은 실제 bar만 최신 `required_history_bars(체크포인트 config)` = warm-up(49) + `window_size` + 여유 50개를 읽습니다. DB는 종목마다 실제 bar를 `max(차트 표시 300, required_history_bars)`개 남기고, 예측 행은 이 개수에 넣지 않습니다.
-- **모델 파일 선택**: `web_app/model/trained/{SYMBOL}_model.pth` 또는 `{SYMBOL}_model_<태그>.pth`만 정확히 매칭하고(GOOG가 GOOGL 파일을 잡지 않음), 그중 수정 시각이 가장 최신인 파일을 씁니다. 파일이 없으면 경고 후 건너뜁니다.
-- **Celery 구성**: `update_models`는 종목별 `try/except`로 실패를 기록하고 다음 종목을 계속 처리하며 종목별 결과 dict를 반환합니다. `train_on_request`는 학습 후 학습한 종목만 `predict_for_symbol.delay(symbol)`로 별도 작업에 넘깁니다(학습 작업 안에서 전 종목 예측을 동기 실행하지 않음).
-- **DB 파일**: `web_app/db.sqlite3`는 git에서 추적하지 않습니다. 새로 받은 뒤 `python manage.py migrate`로 만듭니다. 기존 `web_app/model/trained/*.pth`(이전 v1 형식)는 현재 로더가 거부하므로 다시 학습해야 합니다.
-- **테스트**: `cd web_app && python manage.py test` (임시 in-memory DB, 네트워크·학습 없음, 무작위 가중치의 작은 체크포인트 사용).
-
-# 기본 서비스
-1. 사용자가 요청한 주식 종목에 대해 모델 학습 후 UI에 실시간 예측 결과 제공
-2. 매 1시간마다 종가 예측 모델 업데이트
-
-# 비즈니스 로직
-### 종목 학습 및 예측 플로우
-1. 사용자가 웹 애플리케이션을 통해 주식 종목을 입력
-2. 입력된 종목에 대해 데이터 수집 및 전처리 수행
-3. Decoder-only Transformer 모델을 사용하여 종가 예측 모델 학습
-4. 학습된 모델정보 및 주식 데이터를 데이터베이스에 저장
-5. 초기 학습 완료 시 및 1시간마다 모델을 사용하여 실시간 종가 예측 수행
-
-
-# 설치 및 실행 방법
-아직 프로젝트를 전부 완성하지는 못했지만, 아래의 명령어로 필요한 패키지및 구현된 기능들을 설치하고 실행할 수 있습니다.
-
-### 패키지 설치
-```bash
-uv uv sync
+```
+yfinance ──► data/raw/<SYM>_1h_*.csv  (원본 OHLCV)
+                   │
+                   ▼  data/features.py  build_feature_frame()   ← 학습/평가/예측/웹앱 공용
+        지표 재계산 → 정상(stationary) 피처 → warm-up 49행 제거
+                   │
+                   ▼  model/evaluate.py  시간순 분할 (train/val/test, purge gap ≥ max(future_offset))
+        train 구간으로만 스케일러(피처 z-score, horizon별 타깃 std) 적합
+                   │
+                   ▼  model/train.py     window_size 봉 → TransformerModel → k=1..max(offset) 로그수익률
+        model/trained/<name>.pth   (가중치 + config + 피처 목록 + 스케일러, format v2)
+                   │
+        ┌──────────┴───────────┐
+        ▼                      ▼
+ model/evaluate.py       model/predict.py / web_app (Celery)
+ 지표 + 기준선(persistence,   최신 window → 미래 종가 → DB(StockData, is_predicted=True)
+ drift) → runs/metrics.jsonl             └► Django 대시보드(view/)
 ```
 
-### 모델 학습
+## 폴더 구조
+
+| 경로 | 내용 |
+|---|---|
+| `model/config/config.py` | `ModelConfig`(모든 하이퍼파라미터, 필드별 주석) + `load_config()` |
+| `model/transformer.py` | Decoder-only Transformer (RoPE) |
+| `model/train.py` | 학습 CLI + `load_data`, `train_model` |
+| `model/evaluate.py` | 시간순 분할, 기준선, offset별 지표, JSONL 로그, 체크포인트 평가 CLI |
+| `model/checkpoint.py` | 체크포인트 저장/로드 (구형 형식은 명확한 오류로 거부) |
+| `model/predict.py` | 최신 window로 미래 종가 예측 |
+| `data/features.py`, `trading_calendar.py` | 공용 전처리, 미국 정규장 캘린더 |
+| `data/fetch_data.py`, `preprocess.py` | 데이터 수집, 전처리 CLI |
+| `web_app/` | Django + Celery 서빙 (`domain`, `services`, `repositories`, `view`) |
+| `configs/` | 실험용 설정 파일 예시 |
+| `tests/` | pytest (합성 데이터, CPU) |
+| `scripts/test.ps1`, `scripts/test.sh` | 전체 테스트(pytest + Django) 실행 |
+
+핵심 설계(타깃/스케일러/서빙 스키마)는 아래 "설계 메모"에 정리했습니다. `main.py`는 자리표시 스텁이며 진입점이 아닙니다.
+
+## 환경 설정
+
+Python 3.11+ 와 [uv](https://docs.astral.sh/uv/)를 사용합니다. 의존성은 `pyproject.toml` 한 곳에서만 관리합니다(`requirements.txt` 없음).
+
 ```bash
+uv sync --extra web --extra dev      # 코어 + Django/Celery + pytest
+# 코어만: uv sync     /  노트북 도구까지: --extra notebook
+```
+
+- 코어: numpy, pandas, torch, tensorboard, yfinance. `web`: django, celery, django-celery-results. `dev`: pytest.
+- `pyproject.toml`의 torch는 CUDA 13.0(`cu130`) 인덱스로 고정되어 있습니다. CUDA가 없는 환경에서도 CPU로 동작하지만 휠이 큽니다. 다른 CUDA/CPU 빌드가 필요하면 `[[tool.uv.index]]`/`[tool.uv.sources]`를 바꾸세요.
+- 최소 버전은 테스트에 사용한 버전입니다(torch 2.9.0, numpy 2.3.4, pandas 2.3.3, Django 5.2.8, Celery 5.5.3, pytest 9.x).
+
+## 설정(Config)
+
+기본값은 `ModelConfig`(`model/config/config.py`)에 있고, 각 필드에 설명 주석이 있습니다. 실험별 값은 **코드를 고치지 않고** 다음 순서로 덮어씁니다.
+
+`코드 기본값` < `설정 파일(.toml / .json)` < `CLI 플래그 / --set`
+
+```bash
+python -m model.train --data data/raw/AAPL_1h_X.csv --config configs/example.toml --epoch 5 --set learning_rate=0.001
+```
+
+- 설정 파일의 키는 `ModelConfig` 필드 이름이며, 오타(알 수 없는 키)는 오류입니다. 예시: `configs/example.toml`.
+- 파일 경로를 `--config` 대신 환경변수 `CHARTMODEL_CONFIG`로 줄 수 있습니다. **웹앱은 이 환경변수로 설정을 읽습니다.** (주의: 기본 `epoch`는 100이므로 웹앱의 요청 학습을 짧게 하려면 설정 파일로 줄이세요.)
+- 테스트는 코드에서 작은 `ModelConfig`를 직접 만들어 쓰므로 기본값에 테스트용 값이 섞이지 않습니다.
+
+## 테스트
+
+모든 테스트는 CPU, 합성 데이터, 네트워크 없이 동작하며 전체가 약 10초 안팎입니다. 실데이터 학습은 하지 않습니다.
+
+```bash
+# 저장소 루트에서
+uv run --extra web --extra dev python -m pytest        # tests/ (설정, 피처, 분할/지표, 체크포인트, 학습 스텝, 엔드투엔드 스모크)
+cd web_app && uv run --extra web --extra dev python manage.py test   # Django 테스트 (임시 in-memory DB)
+
+# 위 둘을 한 번에
+powershell -File scripts/test.ps1        # Windows
+sh scripts/test.sh                       # POSIX (활성화된 환경 필요)
+```
+
+- `tests/test_pipeline_smoke.py`: 합성 CSV → 전처리 → 학습 → 체크포인트 저장 → 로드 → 평가 → 예측 전체 경로.
+- 느린 테스트는 `@pytest.mark.slow`로 표시하고 `-m "not slow"`로 제외할 수 있습니다(현재 해당 테스트 없음).
+
+## 학습 / 평가 / 예측 (명령 예시)
+
+```bash
+# 1) 데이터 수집 (data/raw/ 아래 CSV)
+python -m data.fetch_data --ticker AAPL --resolution 1h
+
+# 2) 학습: 종목 CSV 1개 이상 (종목별 시간순 분할). 체크포인트는 --out 또는 model/trained/<첫 CSV 이름>.pth
+python -m model.train --data data/raw/AAPL_1h_<기간>.csv data/raw/GOOGL_1h_<기간>.csv --config configs/example.toml
+
+# 3) 저장된 체크포인트 평가 (스케일러는 체크포인트 것을 그대로 사용, 재적합하지 않음)
+python -m model.evaluate --checkpoint model/trained/AAPL_1h_<기간>.pth --data data/raw/AAPL_1h_<기간>.csv --split test
+
+# 4) 최신 시세로 예측 (yfinance 접속 필요)
+python -m model.predict --ticker AAPL
+```
+
+(위 명령은 문서용이며 이 저장소 정리 작업에서는 실행하지 않았습니다.)
+
+### 지표와 로그
+
+- 학습 종료 시와 `model.evaluate` 실행 시마다 `runs/metrics.jsonl`에 **한 줄(JSON) 추가**됩니다(경로는 `metrics_log_path`, `--log-path ""`로 끔). 기록: git 커밋, config, split, 체크포인트 경로, offset별 MSE/MAE/방향 정확도, 기준선 대비 skill score.
+- 기준선: persistence(변화 없음), drift, always-up, 다수 클래스. 의미 있는 모델이라면 persistence skill score가 0보다 커야 합니다.
+- TensorBoard 로그는 `logs/seed_<seed>/window_<window>/`(`--no-tensorboard`로 끔). `tensorboard --logdir logs`.
+- `runs/`, `logs/`, `data/raw/`, `model/trained/`는 git에서 제외됩니다.
+
+## 웹 앱 (Django + Celery + 브로커)
+
+```bash
+uv sync --extra web
 cd web_app
-python manage.py shell
+python manage.py migrate            # web_app/db.sqlite3 생성 (git 미추적)
+python manage.py runserver          # 대시보드 http://127.0.0.1:8000/
 
-from services.tasks import train_on_request
-
-train_on_request('AAPL') # 'AAPL'을 원하는 주식 심볼로 변경 가능
+# 별도 터미널: 브로커가 떠 있어야 합니다 (기본 RabbitMQ amqp://guest:guest@localhost:5672//)
+#   다른 브로커는 환경변수 CELERY_BROKER_URL (예: redis://localhost:6379/0, redis 패키지 필요)
+celery -A web_app worker -l info -P solo    # Windows는 -P solo 권장
 ```
 
-### 웹 애플리케이션 실행
-```bash
-uv uv sync
+- 종목 학습 요청: `python manage.py shell` → `from services.tasks import train_on_request; train_on_request.delay('AAPL')` (학습 후 해당 종목만 `predict_for_symbol` 작업으로 예측).
+- 전 종목 예측 갱신: `update_models.delay()`. **주기 실행(Celery beat) 설정은 아직 없어** "매 시간 자동 갱신"은 구현되지 않았습니다.
+- 웹 화면에는 학습 요청 UI가 없고, 이미 DB에 있는 종목만 차트로 보여줍니다.
+- 체크포인트 위치: `web_app/model/trained/<SYMBOL>_model.pth` (또는 `<SYMBOL>_model_<태그>.pth`, 수정 시각이 가장 최신인 것 사용).
+- **`web_app/db.sqlite3`는 더 이상 git에서 추적하지 않습니다.** 소유자 체크아웃(`C:/Users/never/GitHub/...`)에 이 브랜치를 merge하면 추적 해제된 파일이 작업 트리에서 삭제될 수 있으므로, **merge 전에 `db.sqlite3`를 반드시 백업**하세요(merge 후 복원 또는 `migrate`로 재생성).
 
-cd web_app
-python manage.py runserver
-```
+## 설계 메모 (현재 상태)
 
-# 향후 계획
-1. 모델 학습 및 예측 기능 완성
-    - 모델 학습 및 예측 기능이 서브 프로세스로 완전히 분리되도록 개선
-2. Django 웹 애플리케이션과의 통합
-3. 테스트 케이스 작성
-4. 프로젝트 리팩터링 및 최적화
-5. 배포 자동화 스크립트 작성
+- **입력**: 원 가격 대신 로그 수익률/비율 피처(`log_ret`, `open/close-1`, `sma/close-1`, `rsi/100-0.5` 등). 피처 목록과 순서는 `ModelConfig.feature_cols` 한 곳입니다. 지표는 OHLCV에서 다시 계산하고 warm-up 49행(`sma_50` 기준)은 버립니다.
+- **스케일러**: 피처 z-score와 타깃 표준편차를 **train 구간 행에만** 적합합니다(전 종목 합산).
+- **타깃**: `log(close_{t+k}/close_t) / train_std_k` (k=1..max(future_offset)), 출력층은 선형. 0이 곧 "변화 없음"이며 평가 시 `exp(out*std)`로 가격 비율로 되돌립니다.
+- **분할**: 종목별 시간순 `train/val/test = 0.7/0.15/0.15`, 경계에 `max(future_offset)`봉 이상의 purge gap. 윈도우가 분할/종목 경계를 넘지 않습니다.
+- **체크포인트(format v2)**: 가중치 + config + 피처 목록 + 스케일러를 한 파일에 저장. 구형(state_dict만 있는) `.pth`는 `IncompatibleCheckpointError`로 거부됩니다.
+- **예측 저장**: 실제 봉과 예측 봉을 `(stock, time)` 유일 키로 같은 테이블에 저장(`is_predicted`, `horizon`, `model_version`). 새 예측은 그 종목의 이전 예측을 지우고 다시 쓰며, 실제 봉이 들어오면 예측을 덮어씁니다. 예측 시각은 `data/trading_calendar.py`(주말, NYSE 휴장, 조기 폐장)로 만듭니다.
+- **Celery**: `update_models`는 종목별 `try/except`로 실패를 격리하고 종목별 결과 dict를 반환합니다.
+
+## 한계 / 미검증 사항
+
+- **실데이터 학습/평가 미실시**: 수정 이후 한 번도 학습하지 않았습니다. 성능, 과적합 여부, persistence 기준선 대비 우위는 알 수 없습니다.
+- **구형 체크포인트 비호환**: git에 남아 있는 `web_app/model/trained/{AAPL,GOOGL}_model.pth`는 구형(v1) 형식이라 로더가 거부합니다. 재학습이 필요하며, 이 두 파일은 호환성 때문에 아직 추적 상태입니다(`.gitignore`의 신규 `*.pth` 무시 규칙은 이미 추적 중인 파일에 적용되지 않음).
+- 캘린더에 없는 임시 휴장, 장전/장후 거래는 반영하지 않습니다. 1시간봉 라벨은 정시로 내린 09:00~15:00 ET입니다.
+- 주기적(매시간) 예측 갱신, 웹 UI에서의 학습 요청, 학습의 별도 프로세스 분리는 미구현입니다.
+- 기본 `epoch=100`과 기본 모델 크기는 실데이터에서 튜닝된 값이 아닙니다.
+- 의존성 락(`uv.lock`)은 torch CUDA 13.0 빌드를 가리킵니다.

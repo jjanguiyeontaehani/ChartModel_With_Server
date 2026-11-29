@@ -51,10 +51,6 @@ def fetch_data_from_yfinance(symbol, resolution, from_date, to_date, directory):
             rs = gain / loss
             return 100 - (100 / (1 + rs))
         
-        # def z_score_normalization(series):
-        #     return (series - series.mean()) / series.std()
-        
-        # data['Volume'] = z_score_normalization(data['Volume'])
         data['MACD'], data['Signal_Line'] = calculate_macd(data)
         data['MACD_Hist'] = data['MACD'] - data['Signal_Line']
         data['SMA_10'] = calculate_sma(data, window=10)

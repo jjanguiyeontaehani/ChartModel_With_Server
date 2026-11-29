@@ -38,7 +38,7 @@ from services.controller import (
     update_stock_datas,
 )
 from repositories.models import Stock
-from model.config.config import ModelConfig
+from model.config.config import load_config
 from model.checkpoint import load_checkpoint
 from model.predict import predict_prices
 from data.features import required_history_bars
@@ -46,7 +46,7 @@ from data.trading_calendar import next_trading_bars
 
 logger = logging.getLogger(__name__)
 
-config = ModelConfig()
+config = load_config()  # defaults, or the file in $CHARTMODEL_CONFIG
 
 # Checkpoints live next to the Django project (web_app/model/trained), independent of the CWD.
 WEB_APP_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))

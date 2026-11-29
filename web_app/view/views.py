@@ -9,8 +9,8 @@ from repositories.models import Stock, StockData
 from services.controller import retrieve_stock_data_from_db, retrieve_model_status_from_db, retrieve_stock_list_from_db
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
-from model.config.config import ModelConfig
-config = ModelConfig()
+from model.config.config import load_config
+config = load_config()
 
 
 def index(request):

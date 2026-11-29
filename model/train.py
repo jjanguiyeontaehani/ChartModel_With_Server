@@ -15,7 +15,7 @@ from torch.utils.tensorboard import SummaryWriter
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
-from model.config.config import ModelConfig
+from model.config.config import ModelConfig, load_config
 from data.features import FeaturePreprocessor, log_return_targets, log_returns_to_ratios
 from data.preprocess import preprocessData, preprocess_chronological
 from model.checkpoint import save_checkpoint
@@ -28,7 +28,6 @@ from model.evaluate import (
 )
 from model.transformer import TransformerModel, precompute_freqs_cis
 
-config = ModelConfig()
 _USE_CONFIG_LOG_PATH = object()
 
 def collate_fn_global(batch, config):
@@ -347,65 +346,89 @@ def validate_model(model, dataloader, freqs_cis, config):
     preds, targets = collect_predictions(model, dataloader, config, freqs_cis=freqs_cis)
     return _legacy_metrics_from_arrays(preds, targets, config.error_threshold)
 
-if __name__ == "__main__":
-    start = time.time()
-    trainfilenames = [
-        # "data/testh.csv",
-        "data/QQQ_1h_2023-08-03_2025-08-01.csv",
-        # "data/test.csv",
-        "data/QQQ_1d_2020-01-01_2025-08-01.csv"
-    ]
+def set_seed(seed):
+    import random
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
 
-    datafiles = [
-        "data/raw/GOOGL_1h_2023-08-15_2025-08-14.csv",
-        "data/raw/AAPL_1h_2023-08-15_2025-08-14.csv",
-        "data/raw/TQQQ_1h_2023-08-15_2025-08-14.csv",
-    ]
+
+def default_checkpoint_path(data_paths, out_dir='model/trained'):
+    """``model/trained/<first CSV stem>.pth``."""
+    stem = os.path.splitext(os.path.basename(data_paths[0]))[0]
+    return os.path.join(out_dir, f"{stem}.pth")
+
+
+def _parse_overrides(args) -> dict:
+    import json
+    overrides = {}
+    for item in args.set or []:
+        key, sep, raw = item.partition('=')
+        if not sep:
+            raise SystemExit(f"--set expects key=value, got {item!r}")
+        try:
+            overrides[key.strip()] = json.loads(raw)
+        except json.JSONDecodeError:
+            overrides[key.strip()] = raw  # bare string, e.g. device=cpu
+    for flag, key in (('epoch', 'epoch'), ('batch_size', 'batch_size'), ('device', 'device'), ('seed', 'seed')):
+        if getattr(args, flag) is not None:
+            overrides[key] = getattr(args, flag)
+    return overrides
+
+
+def main(argv=None) -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Train the Transformer on raw OHLCV CSV file(s).")
+    parser.add_argument('--data', nargs='+', required=True,
+                        help="CSV path(s): 1+ symbol CSVs (chronological split) or 3 CSVs "
+                             "[train valid test] with --split-mode cross_symbol")
+    parser.add_argument('--config', default=None,
+                        help="TOML/JSON config file (default: $CHARTMODEL_CONFIG or built-in defaults)")
+    parser.add_argument('--out', default=None, help="Checkpoint path (default: model/trained/<first CSV stem>.pth)")
+    parser.add_argument('--epoch', type=int, default=None)
+    parser.add_argument('--batch-size', dest='batch_size', type=int, default=None)
+    parser.add_argument('--device', default=None)
+    parser.add_argument('--seed', type=int, default=None)
+    parser.add_argument('--split-mode', dest='split_mode', choices=['chronological', 'cross_symbol'], default=None)
+    parser.add_argument('--set', action='append', metavar='KEY=VALUE',
+                        help="Override any ModelConfig field, e.g. --set learning_rate=0.001 "
+                             "--set future_offset=[1,3]; repeatable (JSON values)")
+    parser.add_argument('--no-tensorboard', action='store_true', help="Do not write TensorBoard logs")
+    args = parser.parse_args(argv)
+
+    overrides = _parse_overrides(args)
+    if args.split_mode:
+        overrides['split_mode'] = args.split_mode
+    config = load_config(args.config, overrides)
+    if config.seed:
+        set_seed(config.seed)
 
     print("Start reading data")
-
-    writer = SummaryWriter(log_dir="logs/seed_" + str(config.seed) + "/window_" + str(config.window_size) + "/")
-
-    if config.seed:
-        def setSeed(seed):
-            import random
-            random.seed(seed)
-            np.random.seed(seed)
-            torch.manual_seed(seed)
-            torch.cuda.manual_seed_all(seed)
-            torch.backends.cudnn.deterministic = True
-            torch.backends.cudnn.benchmark = False
-        setSeed(config.seed)
-
-    # Default split_mode='chronological' splits each symbol's time series by time with a
-    # purge/embargo gap. Set config.split_mode = 'cross_symbol' for cross-symbol generalization
-    # (datafiles[0]=train, datafiles[1]=val, datafiles[2]=test).
-    train_dataloader, validation_dataloader, test_dataloader = load_data(
-        paths=datafiles,
-        config=config,
-    )
-
+    train_dl, valid_dl, test_dl = load_data(paths=args.data, config=config)
     print("Data loaded successfully")
 
-    model_save_path = os.path.join("model/trained", f"{datafiles[0].split('/')[-1].split('.')[0]}.pth")
+    model_save_path = args.out or default_checkpoint_path(args.data)
+    writer = None
+    if not args.no_tensorboard:
+        writer = SummaryWriter(log_dir=f"logs/seed_{config.seed}/window_{config.window_size}/")
 
-    model = TransformerModel(config)
-    model.to(config.device)
+    model = TransformerModel(config).to(config.device)
     model.train()
-    trained_model, test_accuracy = train_model(
-        model,
-        train_dataloader,
-        validation_dataloader,
-        test_dataloader,
-        config,
-        writer,
-        checkpoint_path=model_save_path,
+    trained_model, _ = train_model(
+        model, train_dl, valid_dl, test_dl, config, writer, checkpoint_path=model_save_path,
     )
 
-    # save self-describing checkpoint (weights + config + feature list + train-only scaler)
-    save_checkpoint(model_save_path, trained_model, config, get_preprocessor(train_dataloader))
+    # self-describing checkpoint (weights + config + feature list + train-only scaler)
+    save_checkpoint(model_save_path, trained_model, config, get_preprocessor(train_dl))
     print(f"Model saved to {model_save_path}")
+    if writer:
+        writer.close()
+    return 0
 
-    writer.close()
 
-    print(f"Structured metrics appended to {config.metrics_log_path} (performance.txt untouched)")
+if __name__ == "__main__":
+    raise SystemExit(main())

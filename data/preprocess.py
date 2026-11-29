@@ -94,11 +94,14 @@ def preprocess_chronological(paths, config, preprocessed_dir='data/preprocessed'
 
 
 if __name__ == "__main__":
-    import model.config.config as config_module
+    import argparse
 
-    config = config_module.ModelConfig()
-    data_paths = [
-        'data/raw/AAPL_1h_20231110_20251108.csv',
-    ]
-    preprocess_chronological(data_paths, config)
+    from model.config.config import load_config
+
+    parser = argparse.ArgumentParser(description="Build chronological train/valid/test .npy feature files from raw CSVs.")
+    parser.add_argument('--data', nargs='+', required=True, help="raw symbol CSV path(s)")
+    parser.add_argument('--config', default=None, help="TOML/JSON config file (default: $CHARTMODEL_CONFIG)")
+    parser.add_argument('--out-dir', default='data/preprocessed')
+    cli = parser.parse_args()
+    preprocess_chronological(cli.data, load_config(cli.config), preprocessed_dir=cli.out_dir)
     print("Data preprocessing completed.")

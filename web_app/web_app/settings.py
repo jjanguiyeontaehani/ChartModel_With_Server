@@ -130,19 +130,9 @@ DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 CELERY_RESULT_BACKEND = 'django-db'
 
 
-# test subtask result backend
-# Q_CLUSTER = {
-#     'name': 'DjangQ',
-#     'workers': 4,
-#     'timeout': 90,
-#     'retry': 120,
-#     'schedule': {
-#         'hourly_model_update': {
-#             'func': 'tasks.update_stock_datas',
-#             'schedule_type': 'I',
-#             'minutes': 60,
-#             'kwargs': {'retrain': True},
-#             'hook': 'tasks.model_update_hook',
-#         }
-#     }
-# }
+
+# Celery broker. Default = local RabbitMQ; override e.g. CELERY_BROKER_URL=redis://localhost:6379/0
+# (needs `pip install redis`). Results are stored in the Django DB (django-celery-results).
+import os  # noqa: E402
+
+CELERY_BROKER_URL = os.environ.get('CELERY_BROKER_URL', 'amqp://guest:guest@localhost:5672//')
