@@ -222,6 +222,26 @@ def chronological_split_indices(
     )
 
 
+def walk_forward_prefix_len(n_bars: int, config: ModelConfig, fold: int, n_folds: int) -> int:
+    """Number of leading bars used by expanding walk-forward ``fold`` (0-based) of ``n_folds``.
+
+    The last fold uses all bars; each earlier fold drops one more test-sized block
+    (``round(n_bars * split_ratios[2])`` bars) from the end. Applying the usual ratio split
+    (``chronological_split_indices``) to each prefix gives expanding train sets and test blocks
+    that move forward in time, ending at the newest data in the last fold.
+    """
+    n_folds = int(n_folds)
+    if n_folds < 1 or not 0 <= int(fold) < n_folds:
+        raise ValueError(f"fold must be in [0, {n_folds}), got {fold}")
+    if n_folds > 1 and config.split_dates is not None:
+        raise ValueError("walk_forward_folds > 1 cannot be combined with split_dates (use split_ratios)")
+    step = int(round(n_bars * float(config.split_ratios[2])))
+    prefix = int(n_bars) - (n_folds - 1 - int(fold)) * step
+    if prefix <= 0:
+        raise ValueError(f"Not enough bars ({n_bars}) for {n_folds} walk-forward folds")
+    return prefix
+
+
 def split_dataframe_chronological(
     df: pd.DataFrame,
     config: ModelConfig,
@@ -670,6 +690,71 @@ def append_run_log(
     line = json.dumps(record, allow_nan=False)
     with open(path_str, 'a', encoding='utf-8') as f:
         f.write(line + '\n')
+    return record
+
+
+def _mean_std(values: list) -> dict | None:
+    vals = [float(v) for v in values if v is not None and math.isfinite(float(v))]
+    if not vals:
+        return None
+    arr = np.asarray(vals, dtype=np.float64)
+    return {'mean': float(arr.mean()), 'std': float(arr.std(ddof=0)), 'n': int(arr.size)}
+
+
+def aggregate_run_metrics(metrics_list: Sequence[dict]) -> dict:
+    """Mean/std (population std, ddof=0) of every numeric ``aggregate`` and ``per_offset`` metric
+    across runs (seeds and/or walk-forward folds) of ``compute_metrics`` results.
+
+    Returns ``{'n_runs', 'aggregate': {metric: {'mean','std','n'}}, 'per_offset': {k: {metric: ...}}}``.
+    Metrics that are ``None`` (e.g. undefined skill score) in some runs are averaged over the rest.
+    """
+    if not metrics_list:
+        raise ValueError("metrics_list must not be empty")
+    first = metrics_list[0]
+    agg = {}
+    for name, value in first['aggregate'].items():
+        if isinstance(value, (int, float)) or value is None:
+            agg[name] = _mean_std([m['aggregate'].get(name) for m in metrics_list])
+    per_offset = {}
+    for k, row in first['per_offset'].items():
+        per_offset[k] = {}
+        for name, value in row.items():
+            if isinstance(value, (int, float)) or value is None:
+                per_offset[k][name] = _mean_std([m['per_offset'][k].get(name) for m in metrics_list])
+    return {'n_runs': len(metrics_list), 'aggregate': agg, 'per_offset': per_offset}
+
+
+def append_aggregate_log(
+    log_path: str | os.PathLike,
+    summary: dict,
+    config: ModelConfig,
+    runs: Sequence[dict],
+    split_mode: str | None = None,
+    split_name: str = 'test',
+    checkpoint: str | None = None,
+    git_commit: str | None = None,
+) -> dict:
+    """Append one ``record_type='multi_run_summary'`` JSON line (mean/std across seeds/folds)."""
+    record = {
+        'record_type': 'multi_run_summary',
+        'timestamp': datetime.now(timezone.utc).isoformat(),
+        'git_commit': git_commit if git_commit is not None else get_git_commit(),
+        'split_mode': split_mode or config.split_mode,
+        'split_name': split_name,
+        'checkpoint': checkpoint,
+        'n_runs': summary['n_runs'],
+        'runs': list(runs),  # [{'seed', 'fold', 'best_epoch', 'best_val_loss', ...}]
+        'config': serialize_config(config),
+        'aggregate': summary['aggregate'],
+        'per_offset': summary['per_offset'],
+    }
+    record = _json_safe(record)
+    path_str = os.fspath(log_path)
+    parent = os.path.dirname(path_str)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(path_str, 'a', encoding='utf-8') as f:
+        f.write(json.dumps(record, allow_nan=False) + '\n')
     return record
 
 

@@ -340,7 +340,7 @@ def test_train_model_and_standalone_checkpoint_evaluation_match(tmp_path):
 
     torch.manual_seed(cfg.seed)
     model = TransformerModel(cfg).to(cfg.device)
-    trained_model, test_acc = train_model(
+    trained_model, result = train_model(
         model,
         train_dl,
         val_dl,
@@ -350,7 +350,7 @@ def test_train_model_and_standalone_checkpoint_evaluation_match(tmp_path):
         metrics_log_path=log_path,
         checkpoint_path=str(ckpt_path),
     )
-    assert math.isfinite(test_acc)
+    assert math.isfinite(result["test_accuracy"]) and result["best_epoch"] >= 1
     save_checkpoint(str(ckpt_path), trained_model, cfg, get_preprocessor(train_dl))
 
     train_targets = extract_targets(train_dl)

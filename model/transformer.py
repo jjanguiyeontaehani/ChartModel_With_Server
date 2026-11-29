@@ -41,8 +41,10 @@ def apply_rotary_emb(x: torch.Tensor, freqs_cis: torch.Tensor) -> torch.Tensor:
     # (seq_len, dim_head//2) -> (1, 1, seq_len, dim_head//2): broadcast over batch and heads
     freqs_cis_reshaped = freqs_cis[:seq_len].view(1, 1, seq_len, dim_head // 2)
 
-    real = x[..., :dim_head // 2]
-    imag = x[..., dim_head // 2:]
+    # Rotate in fp32 (complex bf16 does not exist, so this also keeps bf16 autocast working).
+    xf = x.float()
+    real = xf[..., :dim_head // 2]
+    imag = xf[..., dim_head // 2:]
 
     x_complex = torch.view_as_complex(torch.stack((real, imag), dim=-1))
 
@@ -51,7 +53,7 @@ def apply_rotary_emb(x: torch.Tensor, freqs_cis: torch.Tensor) -> torch.Tensor:
     x_rotated_real = x_rotated_complex.real
     x_rotated_imag = x_rotated_complex.imag
 
-    return torch.cat((x_rotated_real, x_rotated_imag), dim=-1)
+    return torch.cat((x_rotated_real, x_rotated_imag), dim=-1).type_as(x)
     
 class RMSNorm(nn.Module):
     def __init__(self, dim: int, eps: float = 1e-6):
@@ -61,7 +63,8 @@ class RMSNorm(nn.Module):
         self.weight = nn.Parameter(torch.ones(dim))
 
     def forward(self, x: torch.Tensor):
-        return F.rms_norm(x, (self.dim,), self.weight, self.eps)
+        # normalize in fp32 (also under bf16 autocast), return in the input dtype
+        return F.rms_norm(x.float(), (self.dim,), self.weight, self.eps).type_as(x)
 
 class MultiHeadAttention(nn.Module):
     def __init__(self, config: ModelConfig):
@@ -72,35 +75,36 @@ class MultiHeadAttention(nn.Module):
         self.dim_model = config.dim_model
         self.dim_head = config.dim_head
         self.scale = self.dim_head ** -0.5
+        self.dropout_p = float(config.dropout)
+        self.debug_checks = bool(getattr(config, 'debug_checks', False))
 
         self.qkv_proj = nn.Linear(config.dim_model, config.dim_model * 3)
         self.out_proj = nn.Linear(config.dim_model, config.dim_model)
-        self.dropout = nn.Dropout(config.dropout)
 
     def forward(self, x, freqs_cis, mask=None):
+        """``mask``: optional bool tensor broadcastable to (B, H, T, T); True = masked OUT (same
+        convention as ``create_attention_mask``). Converted to SDPA's True = attend convention."""
         batch_size, seq_len, _ = x.size()
-        
+
         xqkv = self.qkv_proj(x).chunk(3, dim=-1)
         xq, xk, xv = map(lambda t: t.view(batch_size, seq_len, self.num_heads, self.dim_head).transpose(1, 2), xqkv)
 
         q = apply_rotary_emb(xq, freqs_cis)
         k = apply_rotary_emb(xk, freqs_cis)
 
-        scores = torch.matmul(q, k.transpose(-2, -1)) * self.scale
+        attn_mask = None if mask is None else ~mask.to(torch.bool)
+        out = F.scaled_dot_product_attention(
+            q, k, xv,
+            attn_mask=attn_mask,
+            dropout_p=self.dropout_p if self.training else 0.0,
+            scale=self.scale,
+        )
 
-        if mask is not None:
-            scores = scores.masked_fill(mask, float('-inf'))
+        if self.debug_checks:  # forces a host sync; only for debugging
+            assert torch.isfinite(out).all(), "attention output has NaN/Inf"
 
-        scores = F.softmax(scores, dim=-1)
-
-        assert not torch.isnan(scores).any(), "scores has NaN"
-        assert not torch.isinf(scores).any(), "scores has Inf"
-
-        scores = self.dropout(scores)
-        
-        out = torch.matmul(scores, xv)
         out = out.transpose(1, 2).contiguous().view(batch_size, seq_len, self.dim_model)
-        
+
         return self.out_proj(out)
     
 class TransformerLayer(nn.Module):

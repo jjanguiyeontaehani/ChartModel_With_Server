@@ -21,19 +21,32 @@ class ModelConfig:
     input_size: int = 0  # derived: len(feature_cols); do not set (overwritten in __post_init__)
     input_feature_variants: int = 1  # kept for the model signature; 1 = a single feature view
     # --- model architecture ---
+    # Sized to the data: ~2-7k training windows per symbol (1h bars, ~2y) cannot support the old
+    # 512/1024/3-layer (~6.3M param) model; 128/256/2 layers is ~0.3M params.
     window_size: int = 100  # input bars per sample (the model sees the latest window_size bars)
-    dim_model: int = 512  # transformer hidden size
-    dim_ff: int = 1024  # feed-forward hidden size
-    num_layers: int = 3  # decoder blocks
-    num_heads: int = 4  # attention heads (dim_model must be divisible by this)
-    dropout: float = 0.15
+    dim_model: int = 128  # transformer hidden size
+    dim_ff: int = 256  # feed-forward hidden size
+    num_layers: int = 2  # decoder blocks
+    num_heads: int = 4  # attention heads (dim_model must be divisible by this; dim_head = 32)
+    dropout: float = 0.2  # higher than before (0.15): small, noisy data
     # --- training ---
     batch_size: int = 64
-    epoch: int = 100  # training epochs (ReduceLROnPlateau patience is 15, so short runs never decay lr)
-    learning_rate: float = 0.0015
-    min_learning_rate: float = 0.0001  # lr floor for ReduceLROnPlateau
+    epoch: int = 100  # max training epochs (early stopping usually ends earlier)
+    learning_rate: float = 3e-4  # peak lr (after warmup)
+    min_learning_rate: float = 1e-5  # lr floor: end of the cosine decay / ReduceLROnPlateau floor
+    lr_schedule: str = 'cosine'  # 'cosine' (step-based linear warmup + cosine), 'plateau' (val objective), 'constant'
+    warmup_ratio: float = 0.05  # fraction of total optimizer steps used for linear warmup ('cosine')
+    weight_decay: float = 0.05  # AdamW decay for weight matrices only (no decay: norms, biases, embeddings)
+    grad_clip: float = 1.0  # max global grad norm (<= 0 disables)
+    early_stopping_patience: int = 10  # epochs without val-objective improvement before stopping; 0 = off
+    early_stopping_min_delta: float = 0.0  # improvement must exceed this (absolute, val objective units)
+    amp: bool = False  # bf16 autocast for forward/loss (intended for CUDA; off by default everywhere)
+    preload_to_device: bool = True  # keep features/targets as device tensors and slice windows by index
+    debug_checks: bool = False  # per-forward NaN/Inf checks (forces a device sync; debugging only)
+    num_seeds: int = 1  # runs with seeds seed, seed+1, ...; >1 also logs mean/std to metrics_log_path
+    walk_forward_folds: int = 1  # expanding-window folds (chronological split only); 1 = single split
     pad_token_id: float = 0.0
-    seed: int = 218  # 0/None disables seeding
+    seed: int = 218  # 0/None disables seeding (single run)
     device: str = 'cuda' if torch.cuda.is_available() else 'cpu'
     # --- targets / features ---
     future_offset: list = field(default_factory=lambda: [1, 3, 7, 14, 30])  # evaluated horizons (bars)
@@ -56,6 +69,14 @@ class ModelConfig:
             )
         if self.embargo_bars < 0:
             raise ValueError(f"embargo_bars must be >= 0, got {self.embargo_bars}")
+        if self.lr_schedule not in ('cosine', 'plateau', 'constant'):
+            raise ValueError(f"Invalid lr_schedule={self.lr_schedule!r}; expected 'cosine', 'plateau' or 'constant'")
+        if not 0.0 <= self.warmup_ratio < 1.0:
+            raise ValueError(f"warmup_ratio must be in [0, 1), got {self.warmup_ratio}")
+        if self.early_stopping_patience < 0:
+            raise ValueError(f"early_stopping_patience must be >= 0, got {self.early_stopping_patience}")
+        if int(self.num_seeds) < 1 or int(self.walk_forward_folds) < 1:
+            raise ValueError("num_seeds and walk_forward_folds must be >= 1")
 
         validate_feature_cols(self.feature_cols)
         if list(self.target_cols) != ['close']:

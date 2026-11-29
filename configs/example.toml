@@ -5,7 +5,11 @@
 
 epoch = 30
 batch_size = 64
-learning_rate = 0.0015
+learning_rate = 0.0003
+# early_stopping_patience = 10   # 0 = off
+# num_seeds = 3                 # mean±std of test metrics in runs/metrics.jsonl
+# walk_forward_folds = 3        # expanding-window folds
+# amp = true                    # bf16 autocast (CUDA)
 window_size = 100
 future_offset = [1, 3, 7, 14, 30]
 seed = 218

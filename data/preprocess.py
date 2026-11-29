@@ -62,7 +62,8 @@ def preprocessData(paths, config, preprocessed_dir='data/preprocessed'):
     return out_paths
 
 
-def preprocess_chronological(paths, config, preprocessed_dir='data/preprocessed'):
+def preprocess_chronological(paths, config, preprocessed_dir='data/preprocessed', fold: int | None = None,
+                             n_folds: int = 1):
     """Build features per symbol, drop warm-up rows, THEN split chronologically with purge gap.
 
     Warm-up rows are dropped before splitting, so the split indices refer to post-warm-up rows and
@@ -71,8 +72,11 @@ def preprocess_chronological(paths, config, preprocessed_dir='data/preprocessed'
 
     Returns a list of ``(train_npy, valid_npy, test_npy)`` tuples (one per input symbol path) of
     UNSCALED ``[Date, *feature_cols, close]`` arrays; the scaler is fitted later on train only.
+
+    ``fold``/``n_folds`` select an expanding walk-forward fold: each symbol's (post-warm-up) frame
+    is first cut to ``walk_forward_prefix_len`` leading rows, then split as usual.
     """
-    from model.evaluate import split_dataframe_chronological
+    from model.evaluate import split_dataframe_chronological, walk_forward_prefix_len
 
     os.makedirs(preprocessed_dir, exist_ok=True)
     symbol_split_paths = []
@@ -80,11 +84,15 @@ def preprocess_chronological(paths, config, preprocessed_dir='data/preprocessed'
     for idx, path in enumerate(paths):
         print(f"Preprocessing symbol[{idx}] chronologically: {path}")
         frame = build_feature_frame(read_csv_to_dataframe(path, config), config)
+        suffix = ''
+        if fold is not None and int(n_folds) > 1:
+            frame = frame.iloc[:walk_forward_prefix_len(len(frame), config, fold, n_folds)]
+            suffix = f'_fold{int(fold)}'
         train_df, val_df, test_df = split_dataframe_chronological(frame, config)
 
         split_paths = []
         for split_name, split_df in (('train', train_df), ('valid', val_df), ('test', test_df)):
-            npy_path = os.path.join(preprocessed_dir, f'{split_name}_sym{idx}.npy')
+            npy_path = os.path.join(preprocessed_dir, f'{split_name}_sym{idx}{suffix}.npy')
             np.save(npy_path, frame_to_numpy(split_df, config))
             split_paths.append(npy_path)
 

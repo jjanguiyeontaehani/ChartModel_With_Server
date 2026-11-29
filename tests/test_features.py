@@ -233,6 +233,7 @@ def test_persistence_baseline_skill_zero_under_log_return_target(tmp_path):
 
 
 def test_model_head_is_plain_linear_no_clamp(tiny_config):
+    torch.manual_seed(0)  # unseeded init made this flaky (|W h| can exceed 2 for some draws)
     model = TransformerModel(tiny_config).eval()
     with torch.no_grad():
         model.output_projection.bias.fill_(5.0)  # exp(5) > old clamp max 2.0
@@ -251,8 +252,13 @@ def test_one_training_step_with_shuffle(tmp_path):
     p = tmp_path / 'S.csv'
     make_ohlcv_df(260, seed=10).to_csv(p, index=False)
     tr, va, te = load_data([str(p)], cfg, preprocessed_dir=str(tmp_path / 'prep'))
-    assert isinstance(tr.sampler, RandomSampler)
-    assert isinstance(va.sampler, SequentialSampler) and isinstance(te.sampler, SequentialSampler)
+    # default: device-resident loader; only train is shuffled
+    assert tr.shuffle and not va.shuffle and not te.shuffle
+    # preload_to_device=False keeps the torch DataLoader path
+    tr_dl, va_dl, te_dl = load_data([str(p)], _cfg(batch_size=4, preload_to_device=False),
+                                    preprocessed_dir=str(tmp_path / 'prep2'))
+    assert isinstance(tr_dl.sampler, RandomSampler)
+    assert isinstance(va_dl.sampler, SequentialSampler) and isinstance(te_dl.sampler, SequentialSampler)
 
     torch.manual_seed(0)
     model = TransformerModel(cfg)
