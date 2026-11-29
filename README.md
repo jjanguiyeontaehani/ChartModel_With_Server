@@ -54,7 +54,7 @@ uv sync --extra web --extra dev      # 코어 + Django/Celery + pytest
 # 코어만: uv sync     /  노트북 도구까지: --extra notebook
 ```
 
-- 코어: numpy, pandas, torch, tensorboard, yfinance. `web`: django, celery, django-celery-results. `dev`: pytest.
+- 코어: numpy, pandas, torch, tensorboard, yfinance (Alpaca 수집은 `requests`만 사용, yfinance가 이미 의존). `web`: django, celery, django-celery-results. `dev`: pytest.
 - `pyproject.toml`의 torch는 CUDA 13.0(`cu130`) 인덱스로 고정되어 있습니다. CUDA가 없는 환경에서도 CPU로 동작하지만 휠이 큽니다. 다른 CUDA/CPU 빌드가 필요하면 `[[tool.uv.index]]`/`[tool.uv.sources]`를 바꾸세요.
 - 최소 버전은 테스트에 사용한 버전입니다(torch 2.9.0, numpy 2.3.4, pandas 2.3.3, Django 5.2.8, Celery 5.5.3, pytest 9.x).
 
@@ -112,6 +112,25 @@ sh scripts/test.sh                       # POSIX (활성화된 환경 필요)
 - Django 테스트: 차트 조회가 오늘 봉과 미래 예측 행을 포함하는지, `ModelStatus`(FK·`last_trained`·skill score), 환경변수 설정, 웹 학습 경로(`fit` 재사용).
 - `manage.py test`는 환경변수 없이도 실행됩니다(테스트 실행 시에만 개발용 기본 키·브로커 사용).
 - 느린 테스트는 `@pytest.mark.slow`로 표시하고 `-m "not slow"`로 제외할 수 있습니다(현재 해당 테스트 없음).
+
+## Alpaca 장기 1h 데이터 수집 (선택, 2016~현재)
+
+yfinance 1h는 최근 730일만 제공하므로 `data/fetch_alpaca.py`(Alpaca Market Data REST)를 별도 소스로 둡니다. 웹앱의 실시간 갱신과 `model.predict`는 그대로 yfinance를 씁니다(전환은 미구현).
+
+```bash
+cp .env.example .env     # ALPACA_API_KEY / ALPACA_SECRET_KEY 입력 (.env는 git 무시)
+python -m data.fetch_alpaca --symbols AAPL GOOGL TQQQ --start 2016-01-01 --end today --out data/raw
+```
+
+- 키 발급: alpaca.markets 가입 → Paper Trading 계정 → API Keys 생성(무료, 입금 불필요). 환경변수가 `.env`보다 우선합니다. 키는 출력·로그·예외 메시지에 넣지 않습니다.
+- 출력: `data/raw/{SYMBOL}_1h_alpaca_{start}_{end}.csv` (파일명에 `alpaca` 태그 → yfinance 파일과 섞이지 않음). 컬럼은 `fetch_data.py`와 동일하며 `Date`는 naive UTC, 시간 단위로 내린 봉 시작 시각입니다(정규장 09~15시 ET = 13~19/14~20시 UTC, `data/trading_calendar.py`와 같은 규칙).
+- 옵션: `--adjustment all|split|dividend|raw`(기본 `all` = 분할+배당 보정), `--feed iex|sip`(기본 `iex` 무료; `sip`은 유료 구독), `--include-extended`(프리/애프터 봉 유지, 기본은 정규장만), `--refresh`(이어받기 무시하고 전체 재수집).
+- 동작: 연 단위로 구간을 나누고 `next_page_token`으로 페이지를 이어 받으며, HTTP 429/5xx는 지수 백오프(`Retry-After` 우선, 최대 6회)로 재시도합니다. 같은 심볼·시작일의 기존 파일이 있으면 마지막 봉부터만 받아 합치고 중복을 제거한 뒤 새 end 이름으로 저장하며 이전 파일은 삭제합니다.
+- 주의(한계):
+  - 보정 가격은 호출 시점 기준입니다. 이어받기 이후 새 분할/배당이 생기면 과거 구간과 가격 단위가 어긋나므로 그럴 때는 `--refresh`로 전체를 다시 받으세요. TQQQ처럼 분할이 잦은 종목은 `--adjustment raw`에 학습을 하면 분할일에 가격이 끊기므로 `all`을 쓰세요.
+  - IEX 피드는 IEX 거래소 체결만 반영해 거래량이 SIP(전체 시장)보다 훨씬 작고 일부 시간대 봉이 빌 수 있습니다.
+  - Alpaca 1h 봉은 정시 경계(첫 봉은 09:30~10:00 반봉, 문서 기반 추정·실데이터 미검증)이고 yfinance는 09:30 시작 1h 봉이라 봉 내용이 다를 수 있습니다. 두 소스를 한 학습 세트에 섞지 마세요.
+  - 이 저장소 작업에서는 실제 다운로드를 하지 않았고 테스트(`tests/test_fetch_alpaca.py`)는 HTTP를 모킹합니다.
 
 ## 학습 / 평가 / 예측 (명령 예시)
 
