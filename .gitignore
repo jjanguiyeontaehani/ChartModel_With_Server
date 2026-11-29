@@ -33,3 +33,6 @@ web_app/model/trained/*.pth
 .env
 *.env
 !.env.example
+
+# Alpaca long-history downloads (data/fetch_alpaca.py --out data/alpaca); never commit data
+data/alpaca/

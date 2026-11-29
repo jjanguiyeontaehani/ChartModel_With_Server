@@ -119,18 +119,20 @@ yfinance 1h는 최근 730일만 제공하므로 `data/fetch_alpaca.py`(Alpaca Ma
 
 ```bash
 cp .env.example .env     # ALPACA_API_KEY / ALPACA_SECRET_KEY 입력 (.env는 git 무시)
-python -m data.fetch_alpaca --symbols AAPL GOOGL TQQQ --start 2016-01-01 --end today --out data/raw
+python -m data.fetch_alpaca --symbols AAPL GOOGL TQQQ QQQ --start 2016-01-01 --end today --out data/alpaca
 ```
 
-- 키 발급: alpaca.markets 가입 → Paper Trading 계정 → API Keys 생성(무료, 입금 불필요). 환경변수가 `.env`보다 우선합니다. 키는 출력·로그·예외 메시지에 넣지 않습니다.
-- 출력: `data/raw/{SYMBOL}_1h_alpaca_{start}_{end}.csv` (파일명에 `alpaca` 태그 → yfinance 파일과 섞이지 않음). 컬럼은 `fetch_data.py`와 동일하며 `Date`는 naive UTC, 시간 단위로 내린 봉 시작 시각입니다(정규장 09~15시 ET = 13~19/14~20시 UTC, `data/trading_calendar.py`와 같은 규칙).
-- 옵션: `--adjustment all|split|dividend|raw`(기본 `all` = 분할+배당 보정), `--feed iex|sip`(기본 `iex` 무료; `sip`은 유료 구독), `--include-extended`(프리/애프터 봉 유지, 기본은 정규장만), `--refresh`(이어받기 무시하고 전체 재수집).
-- 동작: 연 단위로 구간을 나누고 `next_page_token`으로 페이지를 이어 받으며, HTTP 429/5xx는 지수 백오프(`Retry-After` 우선, 최대 6회)로 재시도합니다. 같은 심볼·시작일의 기존 파일이 있으면 마지막 봉부터만 받아 합치고 중복을 제거한 뒤 새 end 이름으로 저장하며 이전 파일은 삭제합니다.
+- 키 발급: alpaca.markets 가입 → Paper Trading 계정 → API Keys 생성(무료, 입금 불필요). 환경변수가 `.env`보다 우선합니다(다른 위치의 파일은 `--env-file PATH`). 키는 출력·로그·예외 메시지에 넣지 않습니다.
+- 봉 정의: 기본 `--timeframe 1h`는 30분봉을 받아 **09:30 ET 기준 정규장 1시간봉**으로 다시 묶습니다(09:30-10:30 … 14:30-15:30, 15:30-16:00 반봉 → 하루 7봉; 13:00 조기 폐장일은 4봉, 마지막은 12:30-13:00). open=첫 값, high=최대, low=최소, close=마지막, volume=합. yfinance 1h 봉과 같은 구간입니다. `--timeframe 1Hour`는 Alpaca 원본 정시 정렬 봉(09:00 봉 = 09:30-10:00 내용)이며 파일 태그가 `1hclock`이라 섞이지 않습니다.
+- 라벨: `Date`는 봉 시작 시각을 UTC로 바꿔 **시 단위로 내린** naive 문자열입니다(09:30 ET 봉 → 13:00 UTC(서머타임)/14:00 UTC). 기존 yfinance CSV·`data/trading_calendar.py`와 같은 규칙이라 하류 코드가 두 출처를 똑같이 다룹니다.
+- 출력: `{out}/{SYMBOL}_1h_alpaca_{start}_{end}.csv` (`--end`는 포함 날짜, `today` 가능). 컬럼은 `fetch_data.py`와 동일합니다(OHLCV + 지표; 로더는 OHLCV만 읽음). `data/alpaca/`는 git 무시 대상입니다.
+- 옵션: `--feed sip|iex`(기본 `sip` = 전체 체결 통합 테이프. 무료 플랜도 15분 이전 SIP 과거 데이터 허용. `iex`는 2016년 데이터가 없고 거래량이 작음), `--adjustment all|split|dividend|raw`(기본 `all`), `--include-extended`(`1Hour`에서만 프리/애프터 유지), `--refresh`(=`--no-resume`, 전체 재수집).
+- 동작: 연 단위로 나눠 `next_page_token`으로 페이지를 이어 받고, 429/5xx는 지수 백오프(`Retry-After` 우선, 최대 6회). SIP 요청이 최근 15분 때문에 HTTP 403이면 끝 시각을 지금-16분으로 줄여 한 번 다시 요청합니다. 이어받기: 같은 심볼·시작일 파일이 있으면 그 파일의 **마지막 거래일 전체를 버리고** 그날 00:00 ET부터 다시 받아 합친 뒤 새 end 이름으로 저장하고 이전 파일은 지웁니다(장중에 받아 덜 찬 날을 바로잡음).
 - 주의(한계):
-  - 보정 가격은 호출 시점 기준입니다. 이어받기 이후 새 분할/배당이 생기면 과거 구간과 가격 단위가 어긋나므로 그럴 때는 `--refresh`로 전체를 다시 받으세요. TQQQ처럼 분할이 잦은 종목은 `--adjustment raw`에 학습을 하면 분할일에 가격이 끊기므로 `all`을 쓰세요.
-  - IEX 피드는 IEX 거래소 체결만 반영해 거래량이 SIP(전체 시장)보다 훨씬 작고 일부 시간대 봉이 빌 수 있습니다.
-  - Alpaca 1h 봉은 정시 경계(첫 봉은 09:30~10:00 반봉, 문서 기반 추정·실데이터 미검증)이고 yfinance는 09:30 시작 1h 봉이라 봉 내용이 다를 수 있습니다. 두 소스를 한 학습 세트에 섞지 마세요.
-  - 이 저장소 작업에서는 실제 다운로드를 하지 않았고 테스트(`tests/test_fetch_alpaca.py`)는 HTTP를 모킹합니다.
+  - `adjustment=all`은 받은 시점 기준 분할+배당 보정입니다. 이어받기 이후 새 분할/배당이 생기면 과거 구간과 가격 기준이 어긋나므로 **분할·배당 뒤에는 `--refresh`로 전체를 다시 받으세요**(TQQQ처럼 분할이 잦은 종목 특히).
+  - yfinance 1h CSV는 배당 보정이 없고 받은 시점의 분할 기준입니다. 그래서 `all` 파일과는 배당 몫(AAPL 약 0.44%)이나 이후 분할 배수(TQQQ 2025-11 2:1 → 2배)만큼 가격이 다릅니다. `--adjustment split`으로 받아 같은 기간을 비교하면 봉 내용이 거의 같습니다(close 차이 중앙값 0%).
+  - 조기 폐장일 마지막 12:30-13:00 반봉은 Alpaca 파일에만 있습니다(기존 yfinance CSV에는 이 봉이 빠져 있음).
+  - 조기 폐장일 규칙(7/3·12/24 월~목, 추수감사절 다음 날)은 모듈 안에 들어 있습니다. 이 밖의 임시 단축 거래는 반영되지 않습니다.
 
 ## 학습 / 평가 / 예측 (명령 예시)
 
