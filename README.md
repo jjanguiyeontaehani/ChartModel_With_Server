@@ -25,7 +25,7 @@ uv sync --extra web --extra dev        # 코어 + Django/Celery + pytest (코어
 
 - **두 출처를 섞지 않는다.** yfinance 1h는 배당 보정이 없고 받은 시점의 분할 기준이라 Alpaca `all` 파일과 가격이 다르다(AAPL 배당 몫 약 0.44%, TQQQ 2025-11 2:1 분할 → 2배). 한 실험은 한 출처만 쓴다.
 - **분할·배당이 생긴 뒤에는 `--refresh`로 전체를 다시 받는다.** 이어받기는 마지막 거래일부터 받아 합치므로 과거 구간과 보정 기준이 어긋난다(TQQQ처럼 분할이 잦은 종목 특히).
-- 웹앱의 실시간 갱신과 `model.predict`는 아직 yfinance를 쓴다(Alpaca로의 전환은 미구현).
+- 웹앱의 실시간 갱신·학습 요청은 기본 yfinance이며 `CHARTMODEL_DATA_SOURCE=alpaca`로 Alpaca(SIP)로 전환할 수 있다(웹 앱 절 참고). `model.predict` CLI는 yfinance를 쓴다.
 
 ```bash
 cp .env.example .env     # ALPACA_API_KEY / ALPACA_SECRET_KEY 입력
@@ -68,12 +68,12 @@ model/evaluate.py    model/predict.py / web_app (Celery) → DB(StockData, is_pr
 | `model/checkpoint.py` | 체크포인트 저장/로드(구형은 `IncompatibleCheckpointError`) |
 | `model/predict.py` | 최신 window로 미래 종가 예측(CLI는 yfinance 사용) |
 | `data/features.py`, `trading_calendar.py` | 공용 전처리, 미국 정규장 캘린더 |
-| `data/fetch_data.py`, `fetch_alpaca.py`, `preprocess.py` | yfinance 수집, Alpaca 수집, 전처리 CLI |
-| `web_app/` | Django + Celery 서빙(`domain`, `services`, `repositories`, `view`) |
+| `data/fetch_data.py`, `fetch_alpaca.py`, `preprocess.py` | yfinance 수집, Alpaca 수집, 전처리 CLI(둘 다 웹앱 실시간 갱신에도 쓰인다) |
+| `web_app/` | Django + Celery 서빙(`services`, `repositories`, `view`) |
 | `configs/example.toml` | 실험 설정 예시 |
 | `tests/`, `scripts/test.ps1`, `scripts/test.sh` | pytest(합성 데이터, CPU), 전체 테스트 래퍼 |
 
-`main.py`는 자리표시 스텁이며 진입점이 아니다.
+모든 CLI는 저장소 루트에서 모듈로 실행한다(`python -m model.train`, `python -m data.fetch_alpaca` 등). 스크립트 경로로 직접 실행(`python model/train.py`)은 지원하지 않는다.
 
 ## 설정 (Config)
 
@@ -108,7 +108,7 @@ python -m model.predict --ticker AAPL
 - **분할**: 종목별 시간순 0.7/0.15/0.15, 경계에 `max(future_offset)`봉 이상의 purge gap. window가 분할·종목 경계를 넘지 않는다.
 - **인과 모델**: attention은 항상 causal(SDPA `is_causal=True`), 입력 Conv1d(k=3)는 왼쪽만 padding한다. 출력은 모든 위치에서 "그 봉에서 낸 예측"이다. dense loss는 모든 위치에서 학습하되 분할 끝을 넘는 타깃은 mask한다. **val 목표·평가·예측은 마지막 위치만** 쓰므로 train loss(dense)와 val 값은 직접 비교할 수 없다.
 - **종목·시간 임베딩**: 종목 vector(파일명 앞부분으로 vocab, 미등록은 UNK 0), 시각·요일 embedding, 직전 봉과의 간격 `log1p(시간)`. 시간 피처는 봉 시각만으로 계산한다(`data/features.py::calendar_features`).
-- **체크포인트 format v3**: 구형(state_dict만)과 v2(양방향 attention·대칭 conv)는 `IncompatibleCheckpointError`로 거부한다. 재학습이 필요하다. git에 남은 `web_app/model/trained/{AAPL,GOOGL}_model.pth`는 구형(v1)이라 로더가 거부한다(호환성 때문에 아직 추적 중).
+- **체크포인트 format v3**: 구형(state_dict만)과 v2(양방향 attention·대칭 conv)는 `IncompatibleCheckpointError`로 거부한다. 재학습이 필요하다. 예전에 추적되던 구형(v1) `web_app/model/trained/{AAPL,GOOGL}_model.pth`는 로더가 거부하므로 git에서 제거했다(체크포인트는 `.gitignore` 대상).
 
 ## 웹 앱 (Django + Celery)
 
@@ -119,9 +119,15 @@ export DJANGO_DEBUG=1                 # 로컬 개발. PowerShell: $env:DJANGO_D
 python manage.py migrate              # web_app/db.sqlite3 생성 (git 미추적)
 python manage.py runserver            # 대시보드 http://127.0.0.1:8000/
 
-# 별도 터미널(브로커 필요. DEBUG 기본값: RabbitMQ amqp://guest:guest@localhost:5672//)
-celery -A web_app worker -l info -P solo    # Windows는 -P solo 권장. web_app/에서 실행
+# 별도 터미널(브로커 필요. DEBUG 기본값: RabbitMQ amqp://guest:guest@localhost:5672//). 모두 web_app/에서 실행
+celery -A web_app worker -Q celery -l info -P solo   # 예측·데이터 갱신 큐(기본). Windows는 -P solo 권장
+celery -A web_app worker -Q train  -l info -P solo -n train@%h   # 학습 전용 큐(GPU 작업, 동시 1개)
+celery -A web_app beat -l info                       # 주기 실행(아래 스케줄). beat는 프로세스 1개만
 ```
+
+**큐/스케줄**: `train_on_request`만 `train` 큐로 라우팅되고(`CELERY_TASK_ROUTES`) 나머지는 기본 `celery` 큐다. 학습이 오래 걸려도 예측·갱신 워커가 막히지 않는다. beat는 `update_models`를 기본 **미국 장중 매시 5분**(`5 13-21 * * mon-fri`, UTC → EDT/EST 모두 09:30~16:00 ET를 덮음)에 실행한다. `CHARTMODEL_UPDATE_CRON`("분 시 일 월 요일", UTC)으로 바꾸고 `off`면 끈다. 휴장일에는 새 봉이 없어 갱신이 빈 결과로 끝난다.
+
+> **SQLite 동시성**: 기본 DB는 SQLite(개발용)다. 워커 여러 개와 웹 서버가 동시에 쓰면 `database is locked`가 날 수 있으므로 운영에서는 PostgreSQL을 권장한다(`DATABASES`만 바꾸면 되며 `bulk_create(update_conflicts=True)` upsert는 Django 4.1+에서 SQLite/PostgreSQL 모두 지원).
 
 **환경변수**(`web_app/.env.example`; 이 프로젝트는 `.env`를 자동으로 읽지 않으므로 셸/프로세스 관리자 환경에 넣는다. 실제 값은 커밋 금지):
 
@@ -132,21 +138,30 @@ celery -A web_app worker -l info -P solo    # Windows는 -P solo 권장. web_app
 | `DJANGO_ALLOWED_HOSTS` | 쉼표 구분 호스트. DEBUG이고 비어 있으면 localhost만 허용 |
 | `CELERY_BROKER_URL` | DEBUG가 아니면 필수. 예: `redis://localhost:6379/0`(redis 패키지 필요) |
 | `CHARTMODEL_CONFIG` | 선택. 웹앱이 읽는 모델/학습 설정 파일(TOML/JSON) |
+| `CHARTMODEL_DATA_SOURCE` | `yfinance`(기본) 또는 `alpaca`. 실시간 갱신·학습 데이터 출처. 아래 참고 |
+| `CHARTMODEL_ALPACA_FEED` | `alpaca`일 때 피드(기본 `sip`) |
+| `ALPACA_API_KEY`, `ALPACA_SECRET_KEY` | `alpaca`일 때 워커 환경에 필요(출력·로그 안 함) |
+| `CHARTMODEL_UPDATE_CRON` | beat 스케줄(기본 `5 13-21 * * mon-fri`, `off`로 끔) |
+| `CHARTMODEL_FETCH_OVERLAP_DAYS` | 증분 갱신 시 마지막 봉 이전으로 다시 받는 일수(기본 2, 늦은 보정 반영) |
 
 > **보안: 예전에 `settings.py`에 하드코딩되어 커밋된 `SECRET_KEY`는 git 기록에 남아 있으므로 유출된 것으로 간주해야 한다.** 그 키를 쓴 배포가 있었다면 **새 키로 교체(rotate)** 한다(세션·서명 토큰이 무효화된다). 새 키 생성: `python -c "from django.core.management.utils import get_random_secret_key as g; print(g())"`.
 
-**구성**: `domain`(예측 가격 계산), `services`(`controller` 데이터·학습 흐름, `tasks` Celery 작업), `repositories`(모델·migration `0001`~`0005`), `view`(대시보드 + `app_filters`). 결과 백엔드는 `django-db`(`CeleryTaskRecord`).
+**구성**: `services`(`controller` 데이터·학습 흐름, `tasks` Celery 작업), `repositories`(모델·migration `0001`~`0005`), `view`(대시보드 + `app_filters`). 모델/데이터 패키지(`model`, `data`)는 `settings.py`가 저장소 루트를 `sys.path`에 한 번 추가해 import한다. Celery 결과 백엔드는 `django-db`(`django_celery_results`). `CeleryTaskRecord` 모델은 어디서도 쓰이지 않지만 삭제하려면 migration이 필요해 남겨 두었다(다음 migration 때 제거 가능).
 
 **작업**
 - `train_on_request.delay('AAPL')`: yfinance로 받아 학습 → `web_app/model/trained/<SYMBOL>_model.pth` 저장 → 그 종목만 `predict_for_symbol`을 큐에 넣는다(실행: `python manage.py shell`).
-- `update_models.delay()`: DB의 모든 종목을 갱신·예측한다. 종목별 `try/except`로 실패를 격리하고 종목별 결과 dict를 반환한다. **주기 실행(Celery beat)은 설정돼 있지 않아** "매 시간 자동 갱신"은 구현되지 않았다.
+- `update_models.delay()`: DB의 모든 종목을 갱신·예측한다. 종목별 `try/except`로 실패를 격리하고 종목별 결과 dict를 반환한다. beat가 장중 매시 자동 실행한다.
+- **증분 갱신**: DB에 실제 봉이 있으면 마지막 봉 `- CHARTMODEL_FETCH_OVERLAP_DAYS`일부터만 내려받고(없거나 `force=True`일 때만 729일 전체), 아직 형성 중인 시간봉(라벨+90분이 미래)은 저장하지 않는다. 오늘 봉도 포함한다(예전엔 오늘 0시 이전까지만 받았다).
+- **모델 캐시**: 예측 경로는 체크포인트를 워커 프로세스 안에서 (경로, 수정시각, 크기) 키로 캐시하고(`model.checkpoint.load_checkpoint_cached`, 최대 8개) 추론은 `torch.inference_mode`로 돌린다. 파일이 재학습으로 바뀌면 자동으로 다시 읽는다.
 - 체크포인트는 `<SYMBOL>_model.pth` 또는 `<SYMBOL>_model_<태그>.pth` 중 수정 시각이 가장 최신인 것을 쓴다(정확히 그 종목만 매칭: `GOOG`가 `GOOGL`을 집지 않음). 학습 CSV는 작업의 작업 디렉터리 기준 `data/raw/`(보통 `web_app/data/`, git 제외)에 저장된다.
 
-**예측 저장**: `StockData`에 실제 봉과 예측 봉을 `(stock, time)` 유일 키로 같은 테이블에 둔다. 예측 행은 `is_predicted=True`, `close`와 `open`(= 예측 시작 시점의 마지막 실제 종가), `horizon`(k번째 미래 거래 봉), `model_version`(`파일명@수정시각`), `created_at`만 채우고 `high/low/volume`은 NULL이다. 새 예측은 그 종목의 이전 예측 행을 지우고 다시 쓰며, 실제 봉이 들어오면 같은 시각의 예측을 덮어쓰고 예측은 실제 봉을 덮어쓰지 않는다. 실제 봉은 최근 `max(300, required_history_bars)`개만 유지한다. 학습이 끝나면 `ModelStatus`(종목 FK, `last_trained`, `skill_score` = test persistence skill score, `metrics` JSON, `model_path`)에 한 줄이 추가된다.
+**데이터 출처 전환**: 기본은 yfinance다(소유자 결정 전). `CHARTMODEL_DATA_SOURCE=alpaca`면 `data/fetch_alpaca.py`(SIP, 09:30 기준 정규장 시간봉)로 갱신한다. 봉 경계는 yfinance 1h·Alpaca 학습 CSV와 같아(라벨 = 봉 시작 UTC 시각을 시 단위로 내림) 학습/서빙 데이터가 어긋나지 않는다. 가격 조정 기준은 출처마다 다를 수 있으므로 학습 데이터와 같은 출처를 쓰는 것을 권장한다. Alpaca는 `1h`만 지원한다.
+
+**예측 저장**: `StockData`에 실제 봉과 예측 봉을 `(stock, time)` 유일 키로 같은 테이블에 둔다. 예측 행은 `is_predicted=True`, `close`와 `open`(= 예측 시작 시점의 마지막 실제 종가), `horizon`(k번째 미래 거래 봉), `model_version`(`파일명@수정시각`), `created_at`만 채우고 `high/low/volume`은 NULL이다. 새 예측은 그 종목의 이전 예측 행을 지우고 다시 쓰며, 실제 봉이 들어오면 같은 시각의 예측을 덮어쓰고 예측은 실제 봉을 덮어쓰지 않는다. 실제 봉은 최근 `max(300, required_history_bars)`개만 유지한다. 저장은 `bulk_create(update_conflicts=True)` 한 문장 upsert다. 학습이 끝나면 `ModelStatus`(종목 FK, `last_trained`, `skill_score` = test persistence skill score, `metrics` JSON, `model_path`)에 한 줄이 추가된다.
 
 **거래 캘린더**(`data/trading_calendar.py`): 예측 시각은 외부 패키지 없이 NYSE 규칙으로 만든다. 주말, 휴장(신정, MLK, 대통령의 날, 성금요일, 메모리얼, 준틴스(2022~), 독립기념일, 노동절, 추수감사절, 성탄, 토/일 대체 휴일 규칙), 조기 폐장(13:00: 7/3·추수감사절 다음 날·12/24 월~목)을 반영한다. 봉 라벨은 시 단위로 내린 09:00~15:00 ET(하루 7개, 조기 폐장일 4개)다. `SPECIAL_CLOSURES` 밖의 임시 휴장과 장전/장후 거래는 반영하지 않는다.
 
-**화면**: 이미 DB에 있는 종목만 차트로 보여주고 학습 요청 UI는 없다. 차트 조회는 `now - window_size일` 하한만 두고 상한이 없어 오늘 봉과 모든 미래 예측 행이 보인다.
+**화면**: 이미 DB에 있는 종목만 차트로 보여주고 학습 요청 UI는 없다. 대시보드는 종목 수와 무관하게 쿼리 3개(종목 목록, 전체 봉, 전체 상태)이며 차트에 쓰지 않는 지표는 계산하지 않는다. 차트 조회는 `now - window_size일` 하한만 두고 상한이 없어 오늘 봉과 모든 미래 예측 행이 보인다.
 
 > **`web_app/db.sqlite3`는 더 이상 git이 추적하지 않는다.** 소유자 체크아웃에 이 브랜치를 merge하면 추적 해제된 파일이 작업 트리에서 삭제될 수 있으므로 **merge 전에 `db.sqlite3`를 백업**한다(merge 후 복원하거나 `migrate`로 재생성).
 
@@ -167,6 +182,6 @@ sh scripts/test.sh                       # POSIX (활성화된 환경 필요)
 
 - **실데이터 학습/평가 결과가 이 저장소에 없다.** 성능, 과적합 여부, persistence 대비 우위는 이 코드로 검증된 바 없고, 형제 저장소의 실험은 방향 edge가 없다고 말한다.
 - 구형 체크포인트(`.pth` v1/v2)는 비호환이며 재학습이 필요하다.
-- 주기적(매시간) 예측 갱신, 웹 UI의 학습 요청, 학습의 별도 프로세스 분리는 미구현이다.
-- 웹앱 실시간 데이터는 yfinance(최근 730일)이며 학습용 Alpaca 데이터와 가격 기준이 다르다.
+- 웹 UI의 학습 요청은 미구현이다. 운영 DB는 SQLite 대신 PostgreSQL을 권장한다.
+- 웹앱 기본 실시간 데이터는 yfinance(최근 730일)이며 학습용 Alpaca 데이터와 가격 기준이 다를 수 있다(`CHARTMODEL_DATA_SOURCE=alpaca`로 맞출 수 있음).
 - 캘린더에 없는 임시 휴장·장전/장후 거래는 반영하지 않는다. 기본 `epoch=100`과 모델 크기는 실데이터에서 튜닝한 값이 아니다.
