@@ -93,8 +93,8 @@ class MultiHeadAttention(nn.Module):
         self.out_proj = nn.Linear(config.dim_model, config.dim_model)
 
     def forward(self, x, freqs_cis, mask=None):
-        """``mask``: optional bool tensor broadcastable to (B, H, T, T); True = masked OUT (same
-        convention as ``create_attention_mask``). Converted to SDPA's True = attend convention."""
+        """``mask``: optional bool tensor broadcastable to (B, H, T, T); True = masked OUT.
+        Converted to SDPA's True = attend convention."""
         batch_size, seq_len, _ = x.size()
 
         xqkv = self.qkv_proj(x).chunk(3, dim=-1)
@@ -284,18 +284,3 @@ class TransformerModel(nn.Module):
         if return_all:
             return self.output_projection(self.norm(x))
         return self.output_projection(self.norm(x[:, -1, :]))
-
-def create_attention_mask(input, pad_token_id=0):
-    B, T, D = input.shape
-
-    is_pad = (input == pad_token_id).all(dim=-1)
-    padding_mask = is_pad.unsqueeze(1).unsqueeze(2)
-
-    causal_mask = torch.triu(
-        torch.ones((T, T), dtype=torch.bool, device=input.device),
-        diagonal=1
-    ).unsqueeze(0).unsqueeze(0)
-
-    combined_mask = torch.logical_or(padding_mask, causal_mask)
-
-    return combined_mask

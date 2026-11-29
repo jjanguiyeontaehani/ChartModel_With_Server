@@ -1,6 +1,6 @@
 """Alpaca Market Data hourly bar fetcher (US stocks/ETFs, 2016-present) -> training CSV.
 
-Usage (repo root; keys from env vars or a git-ignored .env, see README):
+Usage (repo root, run as a module; keys from env vars or a git-ignored .env, see README):
     python -m data.fetch_alpaca --symbols AAPL GOOGL TQQQ QQQ --start 2016-01-01 --end today
 
 Design
@@ -48,6 +48,8 @@ import time
 
 import pandas as pd
 
+from data.features import INDICATOR_COLS, RAW_COLS, compute_indicators
+
 # ---- repo-specific settings (the only lines that differ between repositories) ----
 DEFAULT_OUT_DIR = 'data/raw'
 WRITE_INDICATORS = True  # also write fetch_data.py's indicator columns (loaders ignore/recompute them)
@@ -60,9 +62,8 @@ SOURCE_TAG = 'alpaca'
 PAGE_LIMIT = 10000
 MAX_RETRIES = 6
 SIP_DELAY = pd.Timedelta(minutes=16)  # free plan: no SIP data from the last 15 minutes
-OHLCV = ['open', 'high', 'low', 'close', 'volume']
-INDICATORS = ['macd', 'signal_line', 'macd_hist', 'sma_10', 'sma_20', 'sma_50',
-              'upper_band', 'lower_band', 'bollinger_width', 'rsi']
+OHLCV = list(RAW_COLS)
+INDICATORS = list(INDICATOR_COLS)
 DATE_FMT = '%Y-%m-%d %H:%M:%S'
 SESSION_OPEN_MIN = 9 * 60 + 30   # 09:30 ET
 SESSION_CLOSE_MIN = 16 * 60      # 16:00 ET
@@ -263,23 +264,11 @@ def clock_hourly(df60: pd.DataFrame, regular_only: bool = True) -> pd.DataFrame:
 
 
 def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
-    """Same indicator formulas as ``data/fetch_data.py`` (no back-fill; warm-up stays NaN)."""
+    """OHLCV + the shared indicators (``data.features.compute_indicators``; warm-up stays NaN)."""
     out = df.copy()
-    close = out['close']
-    macd = close.ewm(span=12, adjust=False).mean() - close.ewm(span=26, adjust=False).mean()
-    out['macd'] = macd
-    out['signal_line'] = macd.ewm(span=9, adjust=False).mean()
-    out['macd_hist'] = out['macd'] - out['signal_line']
-    for w in (10, 20, 50):
-        out[f'sma_{w}'] = close.rolling(w).mean()
-    sma20, std20 = out['sma_20'], close.rolling(20).std()
-    out['upper_band'] = sma20 + std20 * 2
-    out['lower_band'] = sma20 - std20 * 2
-    out['bollinger_width'] = out['upper_band'] - out['lower_band']
-    delta = close.diff()
-    gain = delta.where(delta > 0, 0).rolling(14).mean()
-    loss = (-delta.where(delta < 0, 0)).rolling(14).mean()
-    out['rsi'] = 100 - 100 / (1 + gain / loss)
+    ind = compute_indicators(out)
+    for col in INDICATORS:
+        out[col] = ind[col]
     return out[OHLCV + INDICATORS]
 
 
@@ -320,11 +309,34 @@ def _et_midnight_utc(ts: pd.Timestamp) -> pd.Timestamp:
     return pd.Timestamp(day).tz_localize(MARKET_TZ).tz_convert('UTC')
 
 
+def fetch_bars_frame(session, symbol: str, start: pd.Timestamp, end: pd.Timestamp, *, headers: dict,
+                     timeframe='1h', adjustment='all', feed='sip', regular_only=True, sleep=time.sleep,
+                     now=None) -> pd.DataFrame:
+    """Session-filtered hourly OHLCV of ``symbol`` in ``[start, end)`` (UTC index; may be empty)."""
+    raw = []
+    for c_start, c_end in year_chunks(start, end):
+        raw.extend(fetch_raw_bars(session, symbol, c_start, c_end, timeframe=TIMEFRAMES[timeframe][0],
+                                  adjustment=adjustment, feed=feed, headers=headers, sleep=sleep, now=now))
+    frame = bars_to_frame(raw)
+    return resample_session_hourly(frame) if timeframe == '1h' else clock_hourly(frame, regular_only)
+
+
+def fetch_hourly_bars(symbol: str, start: pd.Timestamp, end: pd.Timestamp, *, feed='sip', adjustment='all',
+                      session=None) -> pd.DataFrame:
+    """Live-update entry point (web app): ``fetch_bars_frame`` with credentials from the environment."""
+    key, secret = get_credentials()
+    if session is None:
+        import requests
+        session = requests.Session()
+    return fetch_bars_frame(session, symbol, start, end,
+                            headers={'APCA-API-KEY-ID': key, 'APCA-API-SECRET-KEY': secret},
+                            adjustment=adjustment, feed=feed)
+
+
 def fetch_symbol(session, symbol: str, start: pd.Timestamp, end: pd.Timestamp, out_dir: str, *, headers: dict,
                  end_label: str | None = None, timeframe='1h', adjustment='all', feed='sip', regular_only=True,
                  refresh=False, sleep=time.sleep, now=None) -> str:
     """Fetch (incrementally) one symbol into ``[start, end)`` labels and write its CSV; returns the path."""
-    api_tf = TIMEFRAMES[timeframe][0]
     end_label = end_label or f"{end - pd.Timedelta(days=1):%Y-%m-%d}"
     target = output_path(out_dir, symbol, start, end_label, timeframe)
     old_path = None if refresh else find_resume_file(out_dir, symbol, start, timeframe)
@@ -335,12 +347,8 @@ def fetch_symbol(session, symbol: str, start: pd.Timestamp, end: pd.Timestamp, o
         fetch_from = max(start, _et_midnight_utc(existing.index[-1]))
         existing = existing[existing.index < fetch_from]
 
-    raw = []
-    for c_start, c_end in year_chunks(fetch_from, end):
-        raw.extend(fetch_raw_bars(session, symbol, c_start, c_end, timeframe=api_tf, adjustment=adjustment,
-                                  feed=feed, headers=headers, sleep=sleep, now=now))
-    new = bars_to_frame(raw)
-    new = resample_session_hourly(new) if timeframe == '1h' else clock_hourly(new, regular_only)
+    new = fetch_bars_frame(session, symbol, fetch_from, end, headers=headers, timeframe=timeframe,
+                           adjustment=adjustment, feed=feed, regular_only=regular_only, sleep=sleep, now=now)
     df = pd.concat([f for f in (existing, new) if len(f)]) if len(existing) or len(new) else _empty()
     if df.empty:
         raise AlpacaError(f"No bars returned for {symbol} in the requested range (feed={feed}).")
@@ -404,8 +412,6 @@ def main(argv=None, session=None, now=None) -> list[str]:
 
 
 if __name__ == '__main__':
-    if __package__ in (None, ''):  # `python data/fetch_alpaca.py` works as well as `-m data.fetch_alpaca`
-        sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
     try:
         main()
     except AlpacaError as e:

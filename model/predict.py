@@ -1,15 +1,11 @@
 import argparse
 import glob
 import time
-import os
-import sys
 from collections import namedtuple
 
 import numpy as np
 import pandas as pd
 import torch
-
-sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
 from data.features import FeaturePreprocessor, log_returns_to_prices, prepare_inference_window, symbol_index
 from model.checkpoint import load_checkpoint, load_weights_into
@@ -36,7 +32,7 @@ def predict_log_returns(model, x, preprocessor: FeaturePreprocessor, config: Mod
     """
     model.eval()
     freqs_cis = precompute_freqs_cis(config.window_size, config.dim_head, device=config.device)
-    with torch.no_grad():
+    with torch.inference_mode():
         inp = torch.as_tensor(x, dtype=torch.float32, device=config.device)
         sym = torch.full((inp.size(0),), symbol_index(symbol, getattr(config, 'symbol_vocab', None)),
                          dtype=torch.long, device=config.device)
@@ -87,9 +83,7 @@ if __name__ == "__main__":
         start_date=time.strftime('%Y-%m-%d', time.gmtime(time.time() - config.window_size * 24 * 60 * 60)),
         end_date=time.strftime('%Y-%m-%d', time.gmtime()),
     )
-    fetch_data(args)
-
-    file_path = f'data/raw/{ticker}_{args.resolution}_{args.start_date}_{args.end_date}.csv'
+    file_path = fetch_data(args)
     print(f"Using data file: {file_path}")
 
     result = predict_prices(model, read_csv_to_dataframe(file_path, config), config, preprocessor,

@@ -28,13 +28,9 @@ from __future__ import annotations
 
 import dataclasses
 import os
-import sys
+import threading
 
 import torch
-
-ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
-if ROOT not in sys.path:
-    sys.path.insert(0, ROOT)
 
 from data.features import FeaturePreprocessor
 from model.config.config import ModelConfig
@@ -133,6 +129,38 @@ def load_checkpoint(path, device: str | None = None):
     model.to(config.device)
     model.eval()
     return model, config, preprocessor
+
+
+_CACHE_MAX = 8
+_cache: dict = {}
+_cache_lock = threading.Lock()
+
+
+def load_checkpoint_cached(path, device: str | None = None):
+    """``load_checkpoint`` memoized per process, keyed by (path, mtime, size, device).
+
+    A retrained / replaced file changes its mtime or size and is reloaded automatically; the oldest
+    entries are evicted beyond ``_CACHE_MAX``. The returned model is shared (eval mode): do not train it.
+    """
+    st = os.stat(path)
+    key = (os.path.abspath(path), st.st_mtime_ns, st.st_size, device)
+    with _cache_lock:
+        hit = _cache.get(key)
+    if hit is not None:
+        return hit
+    loaded = load_checkpoint(path, device=device)
+    with _cache_lock:
+        for stale in [k for k in _cache if k[0] == key[0]]:
+            del _cache[stale]
+        _cache[key] = loaded
+        while len(_cache) > _CACHE_MAX:
+            del _cache[next(iter(_cache))]
+    return loaded
+
+
+def clear_checkpoint_cache() -> None:
+    with _cache_lock:
+        _cache.clear()
 
 
 def load_weights_into(model: torch.nn.Module, path, config: ModelConfig | None = None) -> torch.nn.Module:

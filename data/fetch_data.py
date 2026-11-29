@@ -1,145 +1,103 @@
+"""yfinance downloader -> training CSV (``Date`` + OHLCV + indicators, see ``data.features.chart_frame``).
+
+Usage (repo root)::
+
+    python -m data.fetch_data --ticker AAPL --resolution 1h --start_date 2024-01-01 --end_date 2024-06-01
+
+Also the yfinance source of the web app (``download_ohlcv``). For the Alpaca/SIP source see
+``data/fetch_alpaca.py``.
+"""
+from __future__ import annotations
+
 import argparse
-import yfinance as yf
-import pandas as pd
-import time
+import logging
 import os
+import sys
+import time
 
-def fetch_data(args):
+import pandas as pd
+import yfinance as yf
 
+from data.features import RAW_COLS, chart_frame
+
+logger = logging.getLogger(__name__)
+
+
+class NoDataError(RuntimeError):
+    """The source returned no bars for the requested range."""
+
+
+def _empty_ohlcv() -> pd.DataFrame:
+    return pd.DataFrame({c: pd.Series(dtype='float64') for c in RAW_COLS},
+                        index=pd.DatetimeIndex([], tz='UTC', name='Date'))
+
+
+def yfinance_to_ohlcv(raw: pd.DataFrame, symbol: str) -> pd.DataFrame:
+    """``yf.download`` result -> lowercase OHLCV on a tz-aware UTC index (empty frame if no data).
+
+    Handles both the ``(Price, Ticker)`` MultiIndex columns of current yfinance and flat columns.
+    Naive timestamps are taken as UTC; rows with a missing OHLCV value are dropped.
+    """
+    if raw is None or raw.empty:
+        return _empty_ohlcv()
+    if isinstance(raw.columns, pd.MultiIndex):
+        tickers = raw.columns.get_level_values(-1)
+        raw = raw.xs(symbol, axis=1, level=-1) if symbol in tickers else raw.droplevel(-1, axis=1)
+    out = raw.rename(columns=lambda c: str(c).lower())[list(RAW_COLS)].dropna()
+    if out.empty:
+        return _empty_ohlcv()
+    idx = pd.DatetimeIndex(out.index)
+    out.index = (idx.tz_localize('UTC') if idx.tz is None else idx.tz_convert('UTC')).rename('Date')
+    return out
+
+
+def download_ohlcv(symbol: str, resolution: str, start, end) -> pd.DataFrame:
+    """Bars of ``symbol`` in ``[start, end)`` from yfinance as lowercase OHLCV (UTC index; may be empty)."""
+    raw = yf.download(symbol, start=start, end=end, interval=resolution, progress=False)
+    return yfinance_to_ohlcv(raw, symbol)
+
+
+def fetch_data(args) -> str:
     from_date = pd.to_datetime(args.start_date).tz_localize('UTC')
     to_date = pd.to_datetime(args.end_date).tz_localize('UTC')
     directory = 'data/raw'
-    if not os.path.exists(directory):
-        os.makedirs(directory)
-
-    fetch_data_from_yfinance(args.ticker, args.resolution, from_date, to_date, directory)
+    os.makedirs(directory, exist_ok=True)
+    return fetch_data_from_yfinance(args.ticker, args.resolution, from_date, to_date, directory)
 
 
-def fetch_data_from_yfinance(symbol, resolution, from_date, to_date, directory):
-    data = yf.download(symbol, start=from_date, end=to_date, interval=resolution)
+def fetch_data_from_yfinance(symbol, resolution, from_date, to_date, directory) -> str:
+    """Download, add indicators, write the CSV and return its path. Raises ``NoDataError`` if empty."""
+    path = (f'{directory}/{symbol}_{resolution}_'
+            f'{from_date.strftime("%Y-%m-%d")}_{to_date.strftime("%Y-%m-%d")}.csv')
+    ohlcv = download_ohlcv(symbol, resolution, from_date, to_date)
+    if ohlcv.empty:
+        raise NoDataError(f"No data found for {symbol} ({resolution}, {from_date} .. {to_date}).")
+    # No back-fill: leading indicator NaNs stay NaN (back-filling leaks future values). Model inputs
+    # are recomputed by data.features.build_feature_frame, which drops the warm-up rows.
+    chart_frame(ohlcv, resolution, from_date, to_date).to_csv(path, index=False)
+    logger.info("Data retrieved successfully: %s", path)
+    return path
 
-    if data[('Volume', symbol)].isnull().all():
-        print("No data found for the specified date range and resolution.")
-        if os.path.exists(f'{directory}/{symbol}_{resolution}_{from_date}_{to_date}.csv'):
-            print(f"Loading existing data from {directory}/{symbol}_{resolution}_{from_date}_{to_date}.csv")
-            df = pd.read_csv(f'{directory}/{symbol}_{resolution}_{from_date}_{to_date}.csv')
-        else:
-            print("No existing data found.")
-            exit(1)
-    else:
-        def calculate_macd(data, short_window=12, long_window=26, signal_window=9):
-            short_ema = data['Close'].ewm(span=short_window, adjust=False).mean()
-            long_ema = data['Close'].ewm(span=long_window, adjust=False).mean()
-            macd = short_ema - long_ema
-            signal_line = macd.ewm(span=signal_window, adjust=False).mean()
-            return macd, signal_line
-        
-        def calculate_sma(data, window=20):
-            return data['Close'].rolling(window=window).mean()
-        
-        def calculate_bollinger_bands(data, window=20, num_std_dev=2):
-            sma = calculate_sma(data, window)
-            rolling_std = data['Close'].rolling(window=window).std()
-            upper_band = sma + (rolling_std * num_std_dev)
-            lower_band = sma - (rolling_std * num_std_dev)
-            return upper_band, lower_band
-        
-        def calculate_rsi(data, window=14):
-            delta = data['Close'].diff()
-            gain = (delta.where(delta > 0, 0)).rolling(window=window).mean()
-            loss = (-delta.where(delta < 0, 0)).rolling(window=window).mean()
-            rs = gain / loss
-            return 100 - (100 / (1 + rs))
-        
-        data['MACD'], data['Signal_Line'] = calculate_macd(data)
-        data['MACD_Hist'] = data['MACD'] - data['Signal_Line']
-        data['SMA_10'] = calculate_sma(data, window=10)
-        data['SMA_20'] = calculate_sma(data, window=20)
-        data['SMA_50'] = calculate_sma(data, window=50)
-        data['Upper_Band'], data['Lower_Band'] = calculate_bollinger_bands(data)
-        data['Bollinger_Width'] = data['Upper_Band'] - data['Lower_Band']
-        data['RSI'] = calculate_rsi(data)
-        # No back-fill: leading indicator NaNs stay NaN (back-filling leaks future values).
-        # Model inputs are recomputed by data.features.build_feature_frame, which drops warm-up rows.
 
-        print("Data retrieved successfully")
-        data.reset_index(inplace=True)
-        if resolution == '1h':
-            data['Date'] = pd.to_datetime(data['Datetime']).dt.floor('h')
-        else:
-            data['Date'] = data['Date'].dt.strftime('%Y-%m-%d')
-        data = data[['Date', 'Open', 'High', 'Low', 'Close', 'Volume',
-                    'MACD', 'Signal_Line', 'MACD_Hist',
-                    'SMA_10', 'SMA_20', 'SMA_50',
-                    'Upper_Band', 'Lower_Band', 'Bollinger_Width',
-                    'RSI']]
-        data.columns = ['Date', 'open', 'high', 'low', 'close', 'volume',
-                        'macd', 'signal_line', 'macd_hist',
-                        'sma_10', 'sma_20', 'sma_50',
-                        'upper_band', 'lower_band', 'bollinger_width',
-                        'rsi']
-        df = pd.DataFrame(data)
-        df['Date'] = pd.to_datetime(df['Date'])
-        df.set_index('Date', inplace=True)
-        df = df[(df.index >= from_date) & (df.index <= to_date)]
-        df = df[['open', 'high', 'low', 'close', 'volume',
-                    'macd', 'signal_line', 'macd_hist',
-                    'sma_10', 'sma_20', 'sma_50',
-                    'upper_band', 'lower_band', 'bollinger_width',
-                    'rsi']]
-        df = df.astype({
-            'open': 'float32',
-            'high': 'float32',
-            'low': 'float32',
-            'close': 'float32',
-            'volume': 'int64',
-            'macd': 'float32',
-            'signal_line': 'float32',
-            'macd_hist': 'float32',
-            'sma_10': 'float32',
-            'sma_20': 'float32',
-            'sma_50': 'float32',
-            'upper_band': 'float32',
-            'lower_band': 'float32',
-            'bollinger_width': 'float32',
-            'rsi': 'float32'
-        })
-        df.reset_index(inplace=True)
-        if resolution == '1h':
-            df['Date'] = df['Date'].dt.strftime('%Y-%m-%d %H:%M:%S')
-        else:
-            df['Date'] = df['Date'].dt.strftime('%Y-%m-%d')
-        df = df.sort_values(by='Date')
-        df.reset_index(drop=True, inplace=True)
-
-        df.to_csv(f'{directory}/{symbol}_{resolution}_{from_date.strftime("%Y-%m-%d")}_{to_date.strftime("%Y-%m-%d")}.csv', index=False)
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description="Fetch and process financial data.")
+    parser.add_argument('--ticker', type=str, default='AAPL', help='Ticker symbol of the stock')
+    parser.add_argument('--resolution', type=str, default='1h',
+                        help='Data resolution (e.g., 1m, 5m, 1h, 1d)')
+    parser.add_argument('--start_date', type=str,
+                        default=time.strftime('%Y-%m-%d', time.gmtime(time.time() - 729 * 24 * 60 * 60)),
+                        help='Start date in YYYY-MM-DD format (default: 729 days ago)')
+    parser.add_argument('--end_date', type=str, default=time.strftime('%Y-%m-%d', time.gmtime()),
+                        help='End date in YYYY-MM-DD format')
+    args = parser.parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format='%(message)s')
+    try:
+        print(fetch_data(args))
+    except NoDataError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
-
-    parser = argparse.ArgumentParser(description="Fetch and process financial data.")
-    parser.add_argument(
-        '--ticker',
-        type=str,
-        default='AAPL',
-        help='Ticker symbol of the stock')
-    parser.add_argument(
-        '--resolution',
-        type=str,
-        default='1h',
-        help='Data resolution (e.g., 1m, 5m, 1h, 1d)')
-    parser.add_argument(
-        '--start_date',
-        type=str,
-        # 729 days ago
-        default=time.strftime('%Y-%m-%d', time.gmtime(time.time() - 729*24*60*60)),
-        help='Start date in YYYY-MM-DD format')
-    parser.add_argument(
-        '--end_date',
-        type=str,
-        default=time.strftime('%Y-%m-%d', time.gmtime()),
-        help='End date in YYYY-MM-DD format')
-
-    args = parser.parse_args()
-
-    fetch_data(args)
+    raise SystemExit(main())

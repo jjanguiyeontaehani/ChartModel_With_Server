@@ -1,12 +1,7 @@
 from dataclasses import dataclass, field, fields
 import os
-import sys
 
 import torch
-
-_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
-if _ROOT not in sys.path:
-    sys.path.insert(0, _ROOT)
 
 from data.features import DEFAULT_FEATURE_COLS, required_raw_columns, validate_feature_cols
 
@@ -60,7 +55,6 @@ class ModelConfig:
     debug_checks: bool = False  # per-forward NaN/Inf checks (forces a device sync; debugging only)
     num_seeds: int = 1  # runs with seeds seed, seed+1, ...; >1 also logs mean/std to metrics_log_path
     walk_forward_folds: int = 1  # expanding-window folds (chronological split only); 1 = single split
-    pad_token_id: float = 0.0
     seed: int = 218  # 0/None disables seeding (single run)
     device: str = 'cuda' if torch.cuda.is_available() else 'cpu'
     # --- targets / features ---

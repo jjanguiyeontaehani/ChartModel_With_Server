@@ -1,9 +1,7 @@
 """P2/P3 tests: stationary features, train-only scaler, warm-up drop, log-return target,
 shared preprocessing for web-app (DB-shaped) frames, shuffle training step. Synthetic CPU only."""
 
-import importlib.util
 import math
-import os
 
 import numpy as np
 import pandas as pd
@@ -11,8 +9,9 @@ import pytest
 import torch
 from torch.utils.data import RandomSampler, SequentialSampler
 
-from conftest import ROOT, make_ohlcv_df
+from conftest import make_ohlcv_df
 from data.features import (
+    chart_frame,
     FeaturePreprocessor,
     calendar_features,
     build_feature_frame,
@@ -24,7 +23,8 @@ from data.features import (
     warmup_bars,
 )
 from data.preprocess import read_csv_to_dataframe
-from model.checkpoint import save_checkpoint
+from model.checkpoint import load_checkpoint, save_checkpoint
+from model.predict import predict_prices
 from model.config.config import ModelConfig
 from model.evaluate import chronological_split_indices, collect_predictions, compute_metrics
 from model.train import get_preprocessor, load_data, train_one_epoch
@@ -278,30 +278,13 @@ def test_one_training_step_with_shuffle(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def _load_web_services():
-    path = os.path.join(ROOT, 'web_app', 'domain', 'services.py')
-    spec = importlib.util.spec_from_file_location('web_domain_services', path)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
-def _db_shaped_df(raw: pd.DataFrame, svc) -> pd.DataFrame:
+def _db_shaped_df(raw: pd.DataFrame) -> pd.DataFrame:
     """Mimic services.controller.retrieve_stock_data_from_db (minus Django) on raw OHLCV."""
-    df = pd.DataFrame({
-        'Datetime': pd.to_datetime(raw['Date']),
-        'Open': raw['open'], 'High': raw['high'], 'Low': raw['low'],
-        'Close': raw['close'], 'Volume': raw['volume'], 'Is_Predicted': False,
-    })
-    df['Date'] = pd.to_datetime(df['Datetime'])
-    df.set_index('Datetime', inplace=True)
-    df = svc.add_technical_indicators(df)
-    df = svc.set_data_index_and_format(df, '1h')
-    return svc.convert_data_to_dataframe(df, pd.Timestamp('2000-01-01'), pd.Timestamp('2100-01-01'), '1h')
+    ohlcv = raw.set_index(pd.to_datetime(raw['Date'], utc=True))[['open', 'high', 'low', 'close', 'volume']]
+    return chart_frame(ohlcv, '1h', pd.Timestamp('2000-01-01'), pd.Timestamp('2100-01-01'))
 
 
 def test_db_shaped_frame_yields_training_columns(tmp_path):
-    svc = _load_web_services()
     cfg = _cfg()
     raw = make_ohlcv_df(220, seed=11)
     # CSV path (training)
@@ -309,7 +292,7 @@ def test_db_shaped_frame_yields_training_columns(tmp_path):
     raw.to_csv(csv, index=False)
     train_frame = build_feature_frame(read_csv_to_dataframe(str(csv), cfg), cfg)
 
-    db_df = _db_shaped_df(raw, svc)
+    db_df = _db_shaped_df(raw)
     assert {'high', 'low', 'macd', 'rsi'} <= set(db_df.columns)  # different shape/order than CSV
     assert db_df[['macd', 'sma_50']].isna().any().any()  # no bfill any more
     web_frame = build_feature_frame(db_df, cfg)
@@ -330,8 +313,7 @@ def test_db_shaped_frame_yields_training_columns(tmp_path):
     pd.testing.assert_frame_equal(raw_frame, train_frame)
 
 
-def test_web_predict_price_returns_prices_from_log_returns(tmp_path):
-    svc = _load_web_services()
+def test_predict_prices_on_db_shaped_frame_returns_prices_from_log_returns(tmp_path):
     cfg = _cfg()
     raw = make_ohlcv_df(220, seed=12)
     arr = frame_to_numpy(build_feature_frame(raw, cfg), cfg)
@@ -341,8 +323,9 @@ def test_web_predict_price_returns_prices_from_log_returns(tmp_path):
     ckpt = tmp_path / 'SYM_model.pth'
     save_checkpoint(str(ckpt), model, cfg, prep)
 
-    db_df = _db_shaped_df(raw, svc)
-    prices = svc.predict_price(str(ckpt), db_df, ModelConfig(device='cpu'))  # default config ignored
+    db_df = _db_shaped_df(raw)
+    loaded_model, loaded_cfg, loaded_prep = load_checkpoint(str(ckpt), device='cpu')
+    prices = predict_prices(loaded_model, db_df, loaded_cfg, loaded_prep)['prices']
     assert prices.shape == (max(cfg.future_offset),)
     assert np.all(np.isfinite(prices)) and np.all(prices > 0)
 

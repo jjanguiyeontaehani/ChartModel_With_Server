@@ -1,7 +1,6 @@
 import copy
 import dataclasses
 import os
-import sys
 import time
 import math
 import pandas as pd
@@ -14,8 +13,6 @@ from torch.utils.data import ConcatDataset, Dataset, DataLoader
 from functools import partial
 from torch.optim.lr_scheduler import LambdaLR, ReduceLROnPlateau
 from torch.utils.tensorboard import SummaryWriter
-
-sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
 from model.config.config import ModelConfig, load_config
 from data.features import (
@@ -631,6 +628,14 @@ def validate_model(model, dataloader, freqs_cis, config):
     return _legacy_metrics_from_arrays(preds, targets, config.error_threshold)
 
 
+def make_writer_factory(config, name: str):
+    """``writer_factory(seed, fold)`` for ``fit``: TensorBoard logs in ``logs/seed_<seed>/<name>[/fold_<k>]``."""
+    def writer_factory(seed, fold):
+        suffix = f"/fold_{fold}" if int(config.walk_forward_folds) > 1 else ''
+        return SummaryWriter(log_dir=f"logs/seed_{seed}/{name}{suffix}")
+    return writer_factory
+
+
 def set_seed(seed):
     import random
     random.seed(seed)
@@ -803,11 +808,7 @@ def main(argv=None) -> int:
     config = load_config(args.config, overrides)
 
     model_save_path = args.out or default_checkpoint_path(args.data)
-    writer_factory = None
-    if not args.no_tensorboard:
-        def writer_factory(seed, fold):
-            suffix = f"/fold_{fold}" if int(config.walk_forward_folds) > 1 else ''
-            return SummaryWriter(log_dir=f"logs/seed_{seed}/window_{config.window_size}{suffix}/")
+    writer_factory = None if args.no_tensorboard else make_writer_factory(config, f"window_{config.window_size}")
 
     # Best-validation checkpoint (weights + config + feature list + train-only scaler) is saved by fit().
     out = fit(args.data, config, checkpoint_path=model_save_path, writer_factory=writer_factory)

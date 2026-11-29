@@ -1,13 +1,8 @@
 import csv
 import os
-import sys
 
 import numpy as np
 import pandas as pd
-
-ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
-if ROOT not in sys.path:
-    sys.path.insert(0, ROOT)
 
 from data.features import build_feature_frame, frame_to_numpy
 

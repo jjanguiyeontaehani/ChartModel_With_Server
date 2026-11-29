@@ -22,6 +22,11 @@ import numpy as np
 import pandas as pd
 
 RAW_COLS = ('open', 'high', 'low', 'close', 'volume')
+INDICATOR_COLS = ('macd', 'signal_line', 'macd_hist', 'sma_10', 'sma_20', 'sma_50',
+                  'upper_band', 'lower_band', 'bollinger_width', 'rsi')
+# Column set / dtypes of the chart + training-CSV frame (``chart_frame``); the single place for them.
+CHART_COLS = RAW_COLS + INDICATOR_COLS
+CHART_DTYPES = {**{c: 'float32' for c in CHART_COLS}, 'volume': 'int64'}
 VOLUME_Z_WINDOW = 20
 PREPROCESSOR_VERSION = 1
 
@@ -73,6 +78,47 @@ def compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
     out['bollinger_width'] = out['upper_band'] - out['lower_band']
     out['rsi'] = calculate_rsi(close)
     return out
+
+
+def _bound_like(value, index: pd.DatetimeIndex) -> pd.Timestamp:
+    """Range bound -> Timestamp comparable with ``index`` (naive values are UTC)."""
+    ts = pd.Timestamp(value)
+    if index.tz is not None:
+        return ts.tz_localize('UTC') if ts.tzinfo is None else ts
+    return ts.tz_convert('UTC').tz_localize(None) if ts.tzinfo is not None else ts
+
+
+def chart_frame(ohlcv: pd.DataFrame, resolution: str = '1h', from_date=None, to_date=None,
+                indicators: bool = True) -> pd.DataFrame:
+    """Lowercase OHLCV frame on a DatetimeIndex -> ``['Date', *CHART_COLS]`` (chart / training CSV).
+
+    The one implementation behind ``data/fetch_data.py``, the web app's yfinance/DB frames and the
+    Alpaca CSV writer: causal indicators (no back-fill; warm-up rows stay NaN), inclusive
+    ``[from_date, to_date]`` filter (``None`` = open, naive bounds are UTC), the shared dtypes, and
+    ``Date`` as a string (``YYYY-MM-DD HH:MM:SS`` floored to the hour for ``1h``, else ``YYYY-MM-DD``).
+    Timezone-aware indexes are converted to UTC first.
+    """
+    df = ohlcv[list(RAW_COLS)].copy()
+    idx = pd.DatetimeIndex(df.index)
+    if idx.tz is not None:
+        idx = idx.tz_convert('UTC')
+    df.index = idx.floor('h') if resolution == '1h' else idx
+    if indicators:
+        ind = compute_indicators(df)
+        for col in INDICATOR_COLS:
+            df[col] = ind[col].to_numpy()
+    else:
+        for col in INDICATOR_COLS:
+            df[col] = np.nan
+    keep = np.ones(len(df), dtype=bool)
+    if from_date is not None:
+        keep &= np.asarray(df.index >= _bound_like(from_date, df.index))
+    if to_date is not None:
+        keep &= np.asarray(df.index <= _bound_like(to_date, df.index))
+    df = df[keep].astype(CHART_DTYPES).sort_index()
+    fmt = '%Y-%m-%d %H:%M:%S' if resolution == '1h' else '%Y-%m-%d'
+    df.insert(0, 'Date', df.index.strftime(fmt))
+    return df.reset_index(drop=True)
 
 
 # ---------------------------------------------------------------------------

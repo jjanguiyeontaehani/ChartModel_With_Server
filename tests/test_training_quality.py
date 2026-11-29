@@ -20,7 +20,7 @@ from model.train import (
     warmup_cosine_factor,
 )
 from model.transformer import (
-    MultiHeadAttention, RMSNorm, TransformerModel, apply_rotary_emb, create_attention_mask,
+    MultiHeadAttention, RMSNorm, TransformerModel, apply_rotary_emb,
     precompute_freqs_cis,
 )
 
@@ -176,7 +176,8 @@ def test_sdpa_matches_manual_attention(use_mask):
     if use_mask:
         inp = torch.randn(3, cfg.window_size, 5)
         inp[0, :2] = 0.0  # padded leading rows exercise the padding part of the mask
-        mask = create_attention_mask(inp)
+        causal = torch.triu(torch.ones(inp.size(1), inp.size(1), dtype=torch.bool), diagonal=1)
+        mask = (inp == 0).all(dim=-1)[:, None, None, :] | causal[None, None]  # True = masked
     with torch.no_grad():
         got, ref = mha(x, freqs, mask=mask), _manual_attention(mha, x, freqs, mask)
     # Query rows whose keys are ALL masked (padded leading rows under the causal mask) were NaN in
