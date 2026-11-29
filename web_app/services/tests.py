@@ -3,12 +3,8 @@ patched out, and checkpoints are tiny random-weight models created in a temp dir
 import datetime as dt
 import os
 import shutil
-import sys
 import tempfile
 
-_REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
-if _REPO_ROOT not in sys.path:
-    sys.path.append(_REPO_ROOT)
 from unittest import mock
 
 import numpy as np

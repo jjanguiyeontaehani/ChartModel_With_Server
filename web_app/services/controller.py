@@ -1,66 +1,72 @@
+"""Web-app data flow: fetch bars, upsert them into the DB, read them back for the dashboard.
+
+Data source: ``settings.CHARTMODEL_DATA_SOURCE`` = ``yfinance`` (default) or ``alpaca``; both yield
+lowercase OHLCV on a tz-aware UTC index with the same 09:30-anchored hourly bar boundaries.
+"""
+import datetime as dt
 import logging
-import time
-import torch
-import numpy as np
-import yfinance as yf
-import pandas as pd
-
 import os
-import sys
 
+import numpy as np
+import pandas as pd
+from django.conf import settings
 from django.db import transaction
+from django.db.models import Max
 from django.utils import timezone
 
-from domain.services import add_technical_indicators, set_data_index_and_format, convert_data_to_dataframe
-from repositories.models import Stock, StockData, ModelStatus
-
-sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
-
+from data.features import RAW_COLS, chart_frame, required_history_bars
 from model.config.config import ModelConfig, load_config
-from model.checkpoint import save_checkpoint
-from data.features import required_history_bars
+from repositories.models import ModelStatus, Stock, StockData
 
 logger = logging.getLogger(__name__)
 
 # Bars the chart shows by default; the DB keeps max(this, required_history_bars(config)) actual bars.
 DEFAULT_VISIBLE_BARS = 300
+# yfinance serves 1h bars for ~730 days only.
+MAX_LOOKBACK_DAYS = 729
+# A bar labelled L (UTC hour) starts at L+30min and lasts <= 1h, so it is complete from L+90min on.
+BAR_COMPLETE_AFTER = pd.Timedelta(minutes=90)
+DB_TIME_FMT = '%Y-%m-%d %H:%M:%S'
+
+
+# ------------------------------------------------------------------------------------------ fetch
+def retrieve_bars(symbol, resolution, from_date, to_date) -> pd.DataFrame:
+    """Bars in ``[from_date, to_date)`` from the configured source: lowercase OHLCV, UTC index (maybe empty)."""
+    source = getattr(settings, 'CHARTMODEL_DATA_SOURCE', 'yfinance')
+    if source == 'alpaca':
+        if resolution != '1h':
+            raise ValueError("The Alpaca data source only supports resolution '1h'")
+        from data.fetch_alpaca import fetch_hourly_bars
+        return fetch_hourly_bars(symbol, pd.Timestamp(from_date, tz='UTC'), pd.Timestamp(to_date, tz='UTC'),
+                                 feed=getattr(settings, 'CHARTMODEL_ALPACA_FEED', 'sip'))
+    from data.fetch_data import download_ohlcv
+    return download_ohlcv(symbol, resolution, from_date, to_date)
 
 
 def fetch_stock_data(symbol, resolution, from_date, to_date):
-    data = retrieve_stock_data_from_yfinance(symbol, resolution, from_date, to_date)
-    if data[('Volume', symbol)].isnull().all():
-        print("No existing data found.")
+    """Chart/training-CSV frame (``data.features.chart_frame``) for the range, or an empty frame."""
+    bars = retrieve_bars(symbol, resolution, from_date, to_date)
+    if bars.empty:
+        logger.warning("No data fetched for %s (%s .. %s)", symbol, from_date, to_date)
         return pd.DataFrame()
-
-    data = add_technical_indicators(data)
     # No bfill: leading indicator NaNs stay NaN (bfill leaked future values into early rows).
-    # Training/prediction recompute features via data.features.build_feature_frame, which drops
-    # the warm-up rows instead.
+    return chart_frame(bars, resolution, from_date, to_date)
 
-    data = set_data_index_and_format(data, resolution)
 
-    df = convert_data_to_dataframe(data, from_date, to_date, resolution)
+def _optional_list(series: pd.Series, cast) -> list:
+    return [None if pd.isna(v) else cast(v) for v in series.tolist()]
 
-    return df
+
+def _utc_datetimes(values) -> list:
+    """Timestamps (naive = UTC) -> list of tz-aware UTC ``datetime`` (vectorized)."""
+    return list(pd.DatetimeIndex(pd.to_datetime(values, utc=True)).to_pydatetime())
 
 
 def _as_utc_datetime(value):
-    """DB/yfinance/forecast timestamps -> tz-aware UTC ``datetime`` (naive values are UTC)."""
+    """Bound -> tz-aware UTC ``datetime`` (naive values are UTC)."""
     ts = pd.Timestamp(value)
     ts = ts.tz_localize('UTC') if ts.tzinfo is None else ts.tz_convert('UTC')
     return ts.to_pydatetime()
-
-
-def _optional_float(value):
-    return None if value is None or pd.isna(value) else float(value)
-
-
-def _optional_int(value):
-    return None if value is None or pd.isna(value) else int(value)
-
-
-def _optional_str(value):
-    return None if value is None or (not isinstance(value, str) and pd.isna(value)) else str(value)
 
 
 def retained_actual_bars(config: ModelConfig | None = None, visible_amount: int | None = None) -> int:
@@ -73,13 +79,18 @@ def retained_actual_bars(config: ModelConfig | None = None, visible_amount: int 
     return max(int(visible_amount or 0), required_history_bars(config))
 
 
+_ACTUAL_UPDATE_FIELDS = ['open', 'high', 'low', 'close', 'volume', 'is_predicted', 'horizon',
+                         'model_version', 'created_at']
+
+
 def save_stock_data_to_db(symbol, df, visible_amount=DEFAULT_VISIBLE_BARS, config: ModelConfig | None = None):
     """Upsert actual and/or predicted bars of ``symbol``.
 
     Schema (see ``repositories.models.StockData``):
 
     * actual rows (``is_predicted`` missing/False): need ``Date, open, high, low, close, volume``;
-      upserted by (stock, time) and always win over a forecast at the same time.
+      upserted by (stock, time) in ONE ``bulk_create(update_conflicts=True)`` and always win over a
+      forecast at the same time (all fields incl. ``is_predicted`` are overwritten).
     * predicted rows (``is_predicted=True``): need ``Date, close``; optional ``open``, ``horizon``,
       ``model_version``. ``high/low/volume`` are stored as NULL. When a frame contains predicted rows,
       the stock's previous forecast rows are deleted first (a new forecast replaces the old one, no
@@ -98,56 +109,54 @@ def save_stock_data_to_db(symbol, df, visible_amount=DEFAULT_VISIBLE_BARS, confi
     now = timezone.now()
 
     with transaction.atomic():
-        for _, row in actual_df.iterrows():
-            StockData.objects.update_or_create(
-                stock=stock,
-                time=_as_utc_datetime(row['Date']),
-                defaults={
-                    'open': float(row['open']),
-                    'high': float(row['high']),
-                    'low': float(row['low']),
-                    'close': float(row['close']),
-                    'volume': int(row['volume']),
-                    'is_predicted': False,
-                    'horizon': None,
-                    'model_version': None,
-                    'created_at': now,
-                },
+        if len(actual_df):
+            actual = pd.DataFrame({
+                'time': pd.to_datetime(actual_df['Date'].to_numpy(), utc=True),
+                **{c: actual_df[c].to_numpy() for c in RAW_COLS},
+            }).drop_duplicates('time', keep='last')  # one row per key in the statement
+            times = pd.DatetimeIndex(actual['time']).to_pydatetime()
+            StockData.objects.bulk_create(
+                [StockData(stock=stock, time=t, open=o, high=h, low=lo, close=c, volume=v,
+                           is_predicted=False, horizon=None, model_version=None, created_at=now)
+                 for t, o, h, lo, c, v in zip(
+                     times, actual['open'].astype(float).tolist(),
+                     actual['high'].astype(float).tolist(), actual['low'].astype(float).tolist(),
+                     actual['close'].astype(float).tolist(), actual['volume'].astype('int64').tolist())],
+                batch_size=500,
+                update_conflicts=True,
+                unique_fields=['stock', 'time'],
+                update_fields=_ACTUAL_UPDATE_FIELDS,
             )
 
         if len(predicted_df):
             StockData.objects.filter(stock=stock, is_predicted=True).delete()
+            times = _utc_datetimes(predicted_df['Date'].to_numpy())
             actual_times = set(
-                StockData.objects.filter(stock=stock, is_predicted=False).values_list('time', flat=True)
+                StockData.objects.filter(stock=stock, is_predicted=False, time__in=times)
+                .values_list('time', flat=True)
             )
+            n = len(times)
+            opens = _optional_list(predicted_df['open'], float) if 'open' in predicted_df else [None] * n
+            horizons = _optional_list(predicted_df['horizon'], int) if 'horizon' in predicted_df else [None] * n
+            versions = (_optional_list(predicted_df['model_version'], str)
+                        if 'model_version' in predicted_df else [None] * n)
+            closes = predicted_df['close'].astype(float).tolist()
             rows = []
-            for _, row in predicted_df.iterrows():
-                when = _as_utc_datetime(row['Date'])
+            for when, op, close, hz, ver in zip(times, opens, closes, horizons, versions):
                 if when in actual_times:
                     logger.warning("Skipping forecast for %s at %s: an actual bar already exists", symbol, when)
                     continue
-                rows.append(StockData(
-                    stock=stock,
-                    time=when,
-                    open=_optional_float(row.get('open')),
-                    high=None,
-                    low=None,
-                    close=float(row['close']),
-                    volume=None,
-                    is_predicted=True,
-                    horizon=_optional_int(row.get('horizon')),
-                    model_version=_optional_str(row.get('model_version')),
-                    created_at=now,
-                ))
-            StockData.objects.bulk_create(rows)
+                rows.append(StockData(stock=stock, time=when, open=op, high=None, low=None, close=close,
+                                      volume=None, is_predicted=True, horizon=hz, model_version=ver,
+                                      created_at=now))
+            StockData.objects.bulk_create(rows, batch_size=500)
 
+        # Prune: delete actual rows older than the keep-th newest one (no id-list round trip).
         keep = retained_actual_bars(config, visible_amount)
-        stale_ids = list(
-            StockData.objects.filter(stock=stock, is_predicted=False)
-            .order_by('-time').values_list('id', flat=True)[keep:]
-        )
-        if stale_ids:
-            StockData.objects.filter(id__in=stale_ids).delete()
+        actual_qs = StockData.objects.filter(stock=stock, is_predicted=False)
+        cutoff = list(actual_qs.order_by('-time').values_list('time', flat=True)[keep - 1:keep])
+        if cutoff:
+            actual_qs.filter(time__lt=cutoff[0]).delete()
 
 
 def retrieve_recent_actual_bars(symbol, n_bars: int) -> pd.DataFrame:
@@ -168,24 +177,42 @@ def retrieve_recent_actual_bars(symbol, n_bars: int) -> pd.DataFrame:
     return df
 
 
-def update_stock_datas(symbol, resolution='1h'):
-    from datetime import datetime, timedelta
+def update_stock_datas(symbol, resolution='1h', force=False, now=None):
+    """Refresh the stored ACTUAL bars of ``symbol`` and return how many bars were upserted.
 
-    for stock in Stock.objects.filter(symbol=symbol):
+    Incremental: only bars from ``CHARTMODEL_FETCH_OVERLAP_DAYS`` before the newest stored actual bar
+    are downloaded (the overlap picks up late corrections and the bar that was still forming last
+    time). A full ``MAX_LOOKBACK_DAYS`` download happens only when the DB has no actual bar for the
+    symbol or ``force=True``. Hourly bars that are still forming are not stored.
+    """
+    stock = Stock.objects.filter(symbol=symbol).first()
+    if stock is None:
+        logger.info("Unknown stock %s; nothing to update", symbol)
+        return 0
 
-        from_date = time.strftime('%Y-%m-%d', time.gmtime(time.time() - 729*24*60*60))
-        to_date = time.strftime('%Y-%m-%d', time.gmtime())
+    now = pd.Timestamp(now if now is not None else timezone.now())
+    now = now.tz_localize('UTC') if now.tzinfo is None else now.tz_convert('UTC')
+    earliest = now - pd.Timedelta(days=MAX_LOOKBACK_DAYS)
+    last = None if force else (StockData.objects.filter(stock=stock, is_predicted=False)
+                               .aggregate(last=Max('time'))['last'])
+    if last is None:
+        start = earliest
+    else:
+        overlap = pd.Timedelta(days=int(getattr(settings, 'CHARTMODEL_FETCH_OVERLAP_DAYS', 2)))
+        start = max(pd.Timestamp(last).tz_convert('UTC') - overlap, earliest)
+    from_date = start.strftime('%Y-%m-%d')
+    to_date = (now + pd.Timedelta(days=1)).strftime('%Y-%m-%d')  # exclusive: includes today's bars
 
-        if from_date >= to_date:
-            print(f"No new data to update for {symbol}.")
-            return
-
-        df = fetch_stock_data(symbol, resolution, from_date, to_date)
-        if not df.empty:
-            save_stock_data_to_db(symbol, df)
-            print(f"Updated stock data for {symbol} from {from_date} to {to_date}.")
-        else:
-            print(f"No new data fetched for {symbol} from {from_date} to {to_date}.")
+    bars = retrieve_bars(symbol, resolution, from_date, to_date)
+    if resolution == '1h' and not bars.empty:
+        bars = bars[bars.index + BAR_COMPLETE_AFTER <= now]
+    if bars.empty:
+        logger.info("No new data fetched for %s from %s to %s.", symbol, from_date, to_date)
+        return 0
+    save_stock_data_to_db(symbol, bars.reset_index())
+    logger.info("Updated %s: %d bars from %s to %s (%s).", symbol, len(bars), from_date, to_date,
+                'full' if last is None else 'incremental')
+    return len(bars)
 
 
 def save_stock_data_to_csv(df, symbol, resolution, from_date, to_date, directory):
@@ -200,101 +227,107 @@ def save_stock_data_to_csv(df, symbol, resolution, from_date, to_date, directory
     return save_dir
 
 
-def retrieve_stock_data_from_yfinance(symbol, resolution, from_date, to_date):
-    data = yf.download(symbol, start=from_date, end=to_date, interval=resolution)
-
-    if data[('Volume', symbol)].isnull().all():
-        raise ValueError("[ERROR] No data found for the specified date range and resolution.")
-
-    return data
-
-
-def retrieve_stock_data_from_db(symbol, from_date=None, to_date=None, resolution='1h'):
-    """Chart data: actual bars with display indicators, plus forecast rows flagged ``is_predicted``.
+# ------------------------------------------------------------------------------------------ read
+def retrieve_stock_data_from_db(symbol, from_date=None, to_date=None, resolution='1h', indicators=True):
+    """Chart data: actual bars (with display indicators), plus forecast rows flagged ``is_predicted``.
 
     ``from_date``/``to_date`` are inclusive bounds; each may be ``None`` (open), an aware/naive
     ``datetime``/``Timestamp`` or a string (naive values are UTC). Pass ``to_date=None`` for "up to the
     newest row" so today's bars and ALL future forecast rows are included (a 'YYYY-MM-DD' upper bound
     means today 00:00 UTC and silently drops them).
 
-    Indicators are computed on actual bars only; forecast rows (close only; NULL high/low/volume) are
-    appended afterwards, sorted by ``Date``.
+    Indicators are computed on actual bars only (skip with ``indicators=False``); forecast rows (close
+    only; NULL high/low/volume) are appended afterwards, sorted by ``Date``.
     """
-    try:
-        stock = Stock.objects.get(symbol=symbol)
-    except Stock.DoesNotExist:
-        return pd.DataFrame()
-
-    from_dt = None if from_date is None else _as_utc_datetime(from_date)
-    to_dt = None if to_date is None else _as_utc_datetime(to_date)
-    stock_data_qs = StockData.objects.filter(stock=stock)
-    if from_dt is not None:
-        stock_data_qs = stock_data_qs.filter(time__gte=from_dt)
-    if to_dt is not None:
-        stock_data_qs = stock_data_qs.filter(time__lte=to_dt)
-    stock_data_qs = stock_data_qs.order_by('time')
-
+    qs = StockData.objects.filter(stock__symbol=symbol)
+    if from_date is not None:
+        qs = qs.filter(time__gte=_as_utc_datetime(from_date))
+    if to_date is not None:
+        qs = qs.filter(time__lte=_as_utc_datetime(to_date))
     columns = ['time', 'open', 'high', 'low', 'close', 'volume', 'is_predicted']
-    raw = pd.DataFrame(list(stock_data_qs.values(*columns)), columns=columns)
+    raw = pd.DataFrame(list(qs.order_by('time').values(*columns)), columns=columns)
     if raw.empty:
         return pd.DataFrame()
 
-    actual = raw[~raw['is_predicted'].astype(bool)].drop(columns='is_predicted')
-    predicted = raw[raw['is_predicted'].astype(bool)]
-
-    if not actual.empty:
-        df = actual.rename(columns={
-            'time': 'Datetime', 'open': 'Open', 'high': 'High', 'low': 'Low',
-            'close': 'Close', 'volume': 'Volume',
-        })
-        df["Date"] = pd.to_datetime(df['Datetime'])
-        df.set_index('Datetime', inplace=True)
-        df = add_technical_indicators(df)
-        # No bfill (lookahead); see fetch_stock_data.
-        df = set_data_index_and_format(df, resolution)
-        df = convert_data_to_dataframe(df, from_dt, to_dt, resolution)
+    is_pred = raw['is_predicted'].astype(bool)
+    actual, predicted = raw[~is_pred], raw[is_pred]
+    if actual.empty:
+        df = pd.DataFrame(columns=['Date', *RAW_COLS])
     else:
-        df = pd.DataFrame(columns=['Date', 'open', 'high', 'low', 'close', 'volume'])
+        ohlcv = actual.set_index(pd.to_datetime(actual['time'], utc=True))[list(RAW_COLS)]
+        df = chart_frame(ohlcv, resolution, from_date, to_date, indicators=indicators)
+        if not indicators:
+            df = df[['Date', *RAW_COLS]]
     df['is_predicted'] = False
 
     if not predicted.empty:
-        fmt = '%Y-%m-%d %H:%M:%S' if resolution == '1h' else '%Y-%m-%d'
+        fmt = DB_TIME_FMT if resolution == '1h' else '%Y-%m-%d'
         pred = pd.DataFrame({
             'Date': pd.to_datetime(predicted['time'], utc=True).dt.tz_localize(None).dt.strftime(fmt),
             'open': predicted['open'].astype('float64'),
             'close': predicted['close'].astype('float64'),
             'is_predicted': True,
         })
-        df = pd.concat([df, pred], ignore_index=True, sort=False)
+        df = pd.concat([f for f in (df, pred) if len(f)], ignore_index=True, sort=False)
         df = df.sort_values(by='Date', kind='mergesort').reset_index(drop=True)
 
     return df
 
 
+def retrieve_chart_points(symbols, from_date=None) -> dict[str, list[dict]]:
+    """Dashboard series for ALL ``symbols`` in ONE query: ``{symbol: [{'date', 'close', 'isPredicted'}]}``.
+
+    Actual bars and forecast rows from ``from_date`` on (no upper bound), oldest first. Only what the
+    chart draws is read: no indicators are computed per request.
+    """
+    symbols = list(symbols)
+    qs = StockData.objects.filter(stock__symbol__in=symbols)
+    if from_date is not None:
+        qs = qs.filter(time__gte=_as_utc_datetime(from_date))
+    series: dict[str, list[dict]] = {symbol: [] for symbol in symbols}
+    rows = qs.order_by('time').values_list('stock__symbol', 'time', 'close', 'is_predicted')
+    for symbol, when, close, predicted in rows.iterator():
+        series[symbol].append({
+            'date': when.astimezone(dt.timezone.utc).strftime(DB_TIME_FMT),
+            'close': None if close is None or np.isnan(close) else float(close),
+            'isPredicted': bool(predicted),
+        })
+    return series
+
+
+_NO_STATUS = {'is_trained': False, 'last_trained': None, 'skill_score': None, 'model_path': None, 'status': None}
+
+
+def retrieve_model_statuses(symbols) -> dict[str, dict]:
+    """Newest training status per symbol in ONE query (symbols without a row get the "untrained" dict)."""
+    symbols = list(symbols)
+    out = {symbol: dict(_NO_STATUS) for symbol in symbols}
+    seen = set()
+    rows = (ModelStatus.objects.filter(stock__symbol__in=symbols)
+            .order_by('-last_trained', '-id')
+            .values('stock__symbol', 'status', 'last_trained', 'skill_score', 'model_path'))
+    for row in rows:
+        symbol = row['stock__symbol']
+        if symbol in seen:
+            continue
+        seen.add(symbol)
+        out[symbol] = {
+            'is_trained': row['status'] == 'Trained',
+            'last_trained': row['last_trained'],
+            'skill_score': row['skill_score'],
+            'model_path': row['model_path'] or None,
+            'status': row['status'],
+        }
+    return out
+
+
 def retrieve_model_status_from_db(symbol):
     """Newest training status of ``symbol``'s model (``ModelStatus`` via its Stock FK)."""
-    status = ModelStatus.objects.filter(stock__symbol=symbol).order_by('-last_trained', '-id').first()
-    if status is None:
-        return {
-            'is_trained': False,
-            'last_trained': None,
-            'skill_score': None,
-            'model_path': None,
-            'status': None,
-        }
-    return {
-        'is_trained': status.status == 'Trained',
-        'last_trained': status.last_trained,
-        'skill_score': status.skill_score,
-        'model_path': status.model_path or None,
-        'status': status.status,
-    }
+    return retrieve_model_statuses([symbol])[symbol]
 
 
 def retrieve_stock_list_from_db():
-    stocks = Stock.objects.all()
-    stock_list = [stock.symbol for stock in stocks]
-    return stock_list
+    return list(Stock.objects.values_list('symbol', flat=True))
 
 
 def train_model(train_file_paths, model_save_path, config: ModelConfig, pre_split: bool = False,
@@ -302,14 +335,9 @@ def train_model(train_file_paths, model_save_path, config: ModelConfig, pre_spli
     """Request training for the web app: the same ``model.train.fit`` as the CLI (best-validation
     checkpoint, early stopping, seeds/walk-forward folds from ``config``), then a ``ModelStatus`` row
     with the saved model's test persistence skill score. Returns the ``ModelStatus``."""
-    from model.train import fit
-    from torch.utils.tensorboard import SummaryWriter
+    from model.train import fit, make_writer_factory
 
     symbol = symbol or os.path.basename(str(train_file_paths[0])).split('_')[0]
-
-    def writer_factory(seed, fold):
-        suffix = f"/fold_{fold}" if int(config.walk_forward_folds) > 1 else ''
-        return SummaryWriter(log_dir=f"logs/seed_{seed}/symbol_{symbol}{suffix}")
 
     result = fit(
         train_file_paths,
@@ -317,7 +345,7 @@ def train_model(train_file_paths, model_save_path, config: ModelConfig, pre_spli
         checkpoint_path=model_save_path,
         pre_split=pre_split,
         split_mode='chronological' if pre_split else config.split_mode,
-        writer_factory=writer_factory,
+        writer_factory=make_writer_factory(config, f"symbol_{symbol}"),
         # every training CSV is this symbol: the checkpoint's symbol vocab is [symbol] (+ UNK)
         symbols=[symbol] * len(train_file_paths),
     )

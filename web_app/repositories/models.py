@@ -64,6 +64,7 @@ class StockData(models.Model):
         return f"{self.stock.symbol} - {self.time}{suffix}"
 
 class CeleryTaskRecord(models.Model):
+    """UNUSED (results go to django_celery_results). Kept only because dropping it needs a migration."""
     task_id = models.CharField(max_length=50, unique=True)
     task_name = models.CharField(max_length=100)
     status = models.CharField(max_length=50)

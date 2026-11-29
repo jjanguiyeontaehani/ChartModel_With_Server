@@ -7,7 +7,7 @@ Task layout (async decision)
   (missing/incompatible checkpoint, yfinance error, too little history) is logged and skipped and
   the remaining symbols still update. Returns a per-symbol status dict.
 * ``predict_for_symbol(symbol)``: the same work for one symbol, as its own task.
-* ``train_on_request(symbol)``: fetch -> train -> save checkpoint, then ENQUEUES
+* ``train_on_request(symbol)`` (routed to the ``train`` queue, see ``CELERY_TASK_ROUTES``): fetch -> train -> save checkpoint, then ENQUEUES
   ``predict_for_symbol.delay(symbol)``. Commit b0b920f had replaced ``update_models.delay()`` with a
   synchronous ``update_models()`` call, which made a single training request re-predict every symbol
   inside the (long, GPU-bound) training task and propagate any other symbol's failure as a training
@@ -17,16 +17,10 @@ Task layout (async decision)
 import logging
 import os
 import re
-import sys
 import time
 
 from celery import shared_task
 import pandas as pd
-
-sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
-_REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
-if _REPO_ROOT not in sys.path:
-    sys.path.append(_REPO_ROOT)
 
 from services.controller import (
     DEFAULT_VISIBLE_BARS,
@@ -39,7 +33,7 @@ from services.controller import (
 )
 from repositories.models import Stock
 from model.config.config import load_config
-from model.checkpoint import load_checkpoint
+from model.checkpoint import load_checkpoint_cached
 from model.predict import predict_prices
 from data.features import required_history_bars
 from data.trading_calendar import next_trading_bars
@@ -102,8 +96,9 @@ def update_symbol_prediction(symbol: str, refresh_data: bool = True) -> dict:
         logger.warning("No checkpoint for %s in %s; skipping prediction", symbol, MODEL_DIR)
         return {'status': 'skipped', 'reason': 'no model file'}
 
-    # The checkpoint's own config decides window/features, hence how much history to read.
-    model, ckpt_config, preprocessor = load_checkpoint(model_file, device=config.device)
+    # The checkpoint's own config decides window/features, hence how much history to read. Loaded once
+    # per worker process and reused until the file changes (path + mtime + size key).
+    model, ckpt_config, preprocessor = load_checkpoint_cached(model_file, device=config.device)
 
     if refresh_data:
         update_stock_datas(symbol, resolution='1h')
@@ -148,7 +143,7 @@ def train_on_request(symbol):
     df = fetch_stock_data(symbol, '1h', from_date, to_date)
 
     if df.empty:
-        print(f"No data available for {symbol}. Skipping training.")
+        logger.warning("No data available for %s. Skipping training.", symbol)
         return
 
     # Save the full series once; load_data(chronological) builds features, drops warm-up rows and

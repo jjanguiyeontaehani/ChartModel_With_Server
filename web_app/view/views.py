@@ -1,26 +1,12 @@
-import os
-import sys
 from datetime import timedelta
 
-import pandas as pd
 from django.shortcuts import render
 from django.utils import timezone
 
-from services.controller import retrieve_stock_data_from_db, retrieve_model_status_from_db, retrieve_stock_list_from_db
-
-sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 from model.config.config import load_config
+from services.controller import retrieve_chart_points, retrieve_model_statuses, retrieve_stock_list_from_db
+
 config = load_config()
-
-
-def chart_points(df: pd.DataFrame) -> list[dict]:
-    """Chart DataFrame -> ``[{'date', 'close', 'isPredicted'}]`` (the shape index.html expects)."""
-    if df is None or df.empty:
-        return []
-    return [
-        {'date': str(d), 'close': None if pd.isna(c) else float(c), 'isPredicted': bool(p)}
-        for d, c, p in zip(df['Date'], df['close'], df['is_predicted'].fillna(False))
-    ]
 
 
 def index(request):
@@ -31,16 +17,17 @@ def index(request):
     now = timezone.now()
     start = now - timedelta(days=config.window_size)
 
-    chart_data = {}
-    model_status = {}
-    for symbol in trained_models:
-        chart_data[symbol] = chart_points(retrieve_stock_data_from_db(symbol, start, None))
-        status = retrieve_model_status_from_db(symbol)
-        model_status[symbol] = {
+    # Three queries in total (stock list, all bars, all statuses), independent of the symbol count.
+    chart_data = retrieve_chart_points(trained_models, start)
+    statuses = retrieve_model_statuses(trained_models)
+    model_status = {
+        symbol: {
             'is_trained': status['is_trained'],
             'last_trained': status['last_trained'].isoformat() if status['last_trained'] else None,
             'skill_score': status['skill_score'],
         }
+        for symbol, status in statuses.items()
+    }
 
     context = {
         "page_title": "Stock Prediction Dashboard",

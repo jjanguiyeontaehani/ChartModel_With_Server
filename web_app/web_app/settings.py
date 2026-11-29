@@ -19,6 +19,13 @@ from django.core.exceptions import ImproperlyConfigured
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
 
+# The model / data packages live in the repository root, one level above the Django project. Every
+# entry point (manage.py, celery, wsgi/asgi) imports these settings first, so this is the only place
+# that puts the root on sys.path.
+REPO_ROOT = BASE_DIR.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.append(str(REPO_ROOT))
+
 
 def _env_bool(name: str, default: bool = False) -> bool:
     value = os.environ.get(name)
@@ -165,3 +172,54 @@ if not CELERY_BROKER_URL:
     if not _ALLOW_DEV_DEFAULTS:
         raise ImproperlyConfigured("CELERY_BROKER_URL is not set (required when DJANGO_DEBUG is off).")
     CELERY_BROKER_URL = 'amqp://guest:guest@localhost:5672//'
+
+
+# Task routing: training is long and GPU-bound, so it gets its own queue ("train"); everything else
+# (update_models, predict_for_symbol, beat jobs) stays on the default "celery" queue. Start workers with
+#   celery -A web_app worker -Q celery --concurrency 4     # prediction / data refresh
+#   celery -A web_app worker -Q train  --concurrency 1     # training (one at a time per GPU)
+CELERY_TASK_ROUTES = {'services.tasks.train_on_request': {'queue': 'train'}}
+
+
+def _beat_schedule() -> dict:
+    """Hourly forecast refresh during US market hours (celery beat).
+
+    ``CHARTMODEL_UPDATE_CRON`` = "minute hour day_of_month month day_of_week" in UTC (celery crontab
+    fields). Default ``5 13-21 * * mon-fri`` = minute 5 of every hour 13..21 UTC, Mon-Fri, which covers
+    the 09:30-16:00 New York session in both EDT and EST (the last bar closes at 20:00 / 21:00 UTC).
+    Set it to ``off`` to disable the schedule.
+    """
+    from celery.schedules import crontab
+
+    raw = os.environ.get('CHARTMODEL_UPDATE_CRON', '5 13-21 * * mon-fri').strip()
+    if raw.lower() in ('off', 'none', 'false', '0', ''):
+        return {}
+    fields = raw.split()
+    if len(fields) != 5:
+        raise ImproperlyConfigured(
+            f"CHARTMODEL_UPDATE_CRON must have 5 fields (minute hour day_of_month month day_of_week), got {raw!r}"
+        )
+    minute, hour, day_of_month, month_of_year, day_of_week = fields
+    return {
+        'update-models-market-hours': {
+            'task': 'services.tasks.update_models',
+            'schedule': crontab(minute=minute, hour=hour, day_of_month=day_of_month,
+                                month_of_year=month_of_year, day_of_week=day_of_week),
+        },
+    }
+
+
+CELERY_BEAT_SCHEDULE = _beat_schedule()
+CELERY_TIMEZONE = 'UTC'
+
+# Live data source for updates: 'yfinance' (default) or 'alpaca' (data/fetch_alpaca.py: SIP feed,
+# 09:30-anchored regular-session hourly bars = the same bar boundaries as yfinance 1h and the
+# Alpaca training CSVs). Alpaca needs ALPACA_API_KEY / ALPACA_SECRET_KEY in the worker environment.
+CHARTMODEL_DATA_SOURCE = os.environ.get('CHARTMODEL_DATA_SOURCE', 'yfinance').strip().lower()
+if CHARTMODEL_DATA_SOURCE not in ('yfinance', 'alpaca'):
+    raise ImproperlyConfigured(
+        f"CHARTMODEL_DATA_SOURCE must be 'yfinance' or 'alpaca', got {CHARTMODEL_DATA_SOURCE!r}"
+    )
+CHARTMODEL_ALPACA_FEED = os.environ.get('CHARTMODEL_ALPACA_FEED', 'sip').strip().lower()
+# Incremental update: re-download this many days before the newest stored bar (late corrections).
+CHARTMODEL_FETCH_OVERLAP_DAYS = int(os.environ.get('CHARTMODEL_FETCH_OVERLAP_DAYS', '2'))
