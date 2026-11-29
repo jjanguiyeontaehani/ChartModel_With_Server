@@ -31,8 +31,20 @@ class ModelConfig:
     pad_token_id: float = 0.0
     device: str = 'cuda' if torch.cuda.is_available() else 'cpu'
     seed: int = 218
+    split_mode: str = 'chronological'  # 'chronological' or 'cross_symbol'
+    split_ratios: tuple = (0.7, 0.15, 0.15)
+    split_dates: tuple | None = None  # optional (val_start_date, test_start_date)
+    embargo_bars: int = 0  # extra embargo bars beyond mandatory max(future_offset) purge gap
+    metrics_log_path: str | None = 'runs/metrics.jsonl'
 
     def __post_init__(self):
+        if self.split_mode not in ('chronological', 'cross_symbol'):
+            raise ValueError(
+                f"Invalid split_mode={self.split_mode!r}; expected 'chronological' or 'cross_symbol'"
+            )
+        if self.embargo_bars < 0:
+            raise ValueError(f"embargo_bars must be >= 0, got {self.embargo_bars}")
+
         self.all_cols = self.feature_cols.copy()
         for col in self.target_cols:
             if col not in self.all_cols:

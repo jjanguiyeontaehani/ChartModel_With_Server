@@ -17,5 +17,6 @@ data/raw/
 data/preprocessed/
 model/trained/
 logs/
+runs/
 web_app/data/
 performance.txt

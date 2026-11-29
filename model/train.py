@@ -9,7 +9,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import torch.optim as optim
-from torch.utils.data import Dataset, DataLoader
+from torch.utils.data import ConcatDataset, Dataset, DataLoader
 from functools import partial
 from torch.optim.lr_scheduler import ReduceLROnPlateau
 from torch.nn.utils.rnn import pad_sequence
@@ -18,9 +18,18 @@ from torch.utils.tensorboard import SummaryWriter
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
 from model.config.config import ModelConfig
-from data.preprocess import preprocessData
+from data.preprocess import preprocessData, preprocess_chronological
+from model.evaluate import (
+    append_run_log,
+    collect_predictions,
+    compute_metrics,
+    extract_targets,
+    format_eval_summary,
+)
 from model.transformer import TransformerModel, precompute_freqs_cis, create_attention_mask
+
 config = ModelConfig()
+_USE_CONFIG_LOG_PATH = object()
 
 def collate_fn_global(batch, config):
     x, y_price = zip(*batch)
@@ -51,9 +60,12 @@ class PreprocessedDataset(Dataset):
         self.target_val_idx = config.all_cols.index(config.target_cols[0])
         self.window_size = config.window_size
         self.future_offset = config.future_offset
-        self.path = path
-
-        self.np = np.load(path, mmap_mode='r')
+        if isinstance(path, np.ndarray):
+            self.path = None
+            self.np = path
+        else:
+            self.path = path
+            self.np = np.load(path, mmap_mode='r')
 
         self.index = pd.to_datetime(self.np[:, 0], unit='s')
         
@@ -103,27 +115,63 @@ class PreprocessedDataset(Dataset):
 
         return data_tensor, target_price
     
-def load_data(paths, config):
+def load_data(paths, config, split_mode=None, pre_split=False, preprocessed_dir='data/preprocessed'):
+    """Build (train_dl, valid_dl, test_dl) for chronological or cross-symbol evaluation.
+
+    - ``split_mode='chronological'`` (default): each CSV in ``paths`` is split chronologically
+      by time with a purge/embargo gap of at least ``max(config.future_offset)`` bars, and
+      per-symbol datasets are combined via ``ConcatDataset`` so no window straddles symbols or
+      splits.
+    - ``split_mode='cross_symbol'``: legacy cross-symbol generalization mode expecting 3 CSV
+      paths ``[train_path, valid_path, test_path]``.
+    - ``pre_split=True``: treats 3 CSV paths as already-split train/valid/test files (used by
+      ``web_app/services/tasks.py`` after chronological DataFrame splitting).
+    """
+    mode = split_mode or config.split_mode
+    if mode not in ('chronological', 'cross_symbol'):
+        raise ValueError(f"Unsupported split_mode={mode!r}; expected 'chronological' or 'cross_symbol'")
+
+    collator = partial(collate_fn_global, config=config)
+    pin_memory = config.device != 'cpu'
+
+    if pre_split or mode == 'cross_symbol':
+        if len(paths) != 3:
+            raise ValueError(
+                f"Expected 3 paths [train, valid, test] when pre_split={pre_split} or "
+                f"split_mode={mode!r}, got {len(paths)}"
+            )
+        npy_paths = preprocessData(paths, config, preprocessed_dir=preprocessed_dir)
+        dataloaders = []
+        for npy_path in npy_paths:
+            dataset = PreprocessedDataset(npy_path, config)
+            dataloaders.append(
+                DataLoader(
+                    dataset,
+                    batch_size=config.batch_size,
+                    shuffle=False,
+                    collate_fn=collator,
+                    pin_memory=pin_memory,
+                )
+            )
+        return tuple(dataloaders)
+
+    if not paths:
+        raise ValueError("paths must contain at least one symbol CSV in chronological split mode")
+
+    sym_npy_tuples = preprocess_chronological(paths, config, preprocessed_dir=preprocessed_dir)
     dataloaders = []
-
-    preprocessData(paths, config)
-
-    for i, path in enumerate(paths):
-        split = ['train', 'valid', 'test'][i]
-
-        npy_path = os.path.join('data/preprocessed', f'{split}.npy')
-        dataset = PreprocessedDataset(npy_path, config)
-
-        collator = partial(collate_fn_global, config=config)
-        
-        dl = DataLoader(
-            dataset,
-            batch_size=config.batch_size,
-            shuffle=False,
-            collate_fn=collator,
-            pin_memory=True
+    for split_idx in range(3):
+        datasets = [PreprocessedDataset(sym_paths[split_idx], config) for sym_paths in sym_npy_tuples]
+        combined = datasets[0] if len(datasets) == 1 else ConcatDataset(datasets)
+        dataloaders.append(
+            DataLoader(
+                combined,
+                batch_size=config.batch_size,
+                shuffle=False,
+                collate_fn=collator,
+                pin_memory=pin_memory,
+            )
         )
-        dataloaders.append(dl)
 
     train_dl, valid_dl, test_dl = dataloaders
     return train_dl, valid_dl, test_dl
@@ -163,16 +211,42 @@ def train_one_epoch(model, train_dataloader, optimizer, freqs_cis, config):
 
     return epoch_loss / max(batch_count, 1)
 
-def train_model(model, train_dataloader, validation_dataloader, test_dataloader, config, writer=None):
+def _legacy_metrics_from_arrays(preds: np.ndarray, targets: np.ndarray, error_threshold: float):
+    running_loss = float(np.mean((preds - targets) ** 2))
+    error_ratio = np.abs(preds - targets) / (targets + 1e-6)
+    accuracies = (error_ratio < error_threshold).mean(axis=0) * 100.0
+    error_ratios = error_ratio.mean(axis=0) * 100.0
+    error_trends = ((preds - targets) / (targets + 1e-6)).mean(axis=0) * 100.0
+    running_accuracy_ud = ((targets > 1.0) == (preds > 1.0)).mean(axis=0) * 100.0
+    running_accuracy = float(accuracies.mean())
+    return running_loss, running_accuracy, running_accuracy_ud, accuracies, error_ratios, error_trends
+
+
+def train_model(
+    model,
+    train_dataloader,
+    validation_dataloader,
+    test_dataloader,
+    config,
+    writer=None,
+    metrics_log_path=_USE_CONFIG_LOG_PATH,
+    split_mode=None,
+    checkpoint_path=None,
+):
     startTime = time.time()
     avg_loss = 0.0
     trainLossHistory = []
     validationLossHistory = []
     validationAccuracyHistory = []
     validationAccuracyHistory_ud = []
-    
+
+    effective_split_mode = split_mode or config.split_mode
+    effective_log_path = (
+        config.metrics_log_path if metrics_log_path is _USE_CONFIG_LOG_PATH else metrics_log_path
+    )
+
     optimizer = optim.AdamW(model.parameters(), lr=config.learning_rate, betas=(0.9, 0.98), eps=1e-9)
-    scheduler = ReduceLROnPlateau(optimizer, mode='min', factor=0.7, patience=15, min_lr= config.min_learning_rate)
+    scheduler = ReduceLROnPlateau(optimizer, mode='min', factor=0.7, patience=15, min_lr=config.min_learning_rate)
     freqs_cis = precompute_freqs_cis(config.window_size, config.dim_head, device=config.device)
 
     for epoch in range(config.epoch):
@@ -181,7 +255,9 @@ def train_model(model, train_dataloader, validation_dataloader, test_dataloader,
         avg_loss = train_one_epoch(model, train_dataloader, optimizer, freqs_cis, config)
         trainLossHistory.append(avg_loss)
 
-        val_loss, val_acc, val_acc_ud, val_accuracies, error_ratios, error_trends = validate_model(model, validation_dataloader, freqs_cis, config)
+        val_loss, val_acc, val_acc_ud, val_accuracies, error_ratios, error_trends = validate_model(
+            model, validation_dataloader, freqs_cis, config
+        )
         scheduler.step(val_loss)
         print(f"Validation Loss after Epoch {epoch+1}: {val_loss:.6f}, Validation Accuracy: {val_acc:.2f}")
         model.train()
@@ -199,9 +275,9 @@ def train_model(model, train_dataloader, validation_dataloader, test_dataloader,
             if val_acc_ud is not None:
                 writer.add_scalar('Accuracy/validation_ud', torch.tensor(val_acc_ud).mean(), epoch+1)
             if val_accuracies is not None:
-                for i, val_acc in enumerate(val_accuracies):
+                for i, offset_acc in enumerate(val_accuracies):
                     if i+1 in config.future_offset:
-                        writer.add_scalar(f'Accuracy/validation_offset_{i+1}', val_acc, epoch+1)
+                        writer.add_scalar(f'Accuracy/validation_offset_{i+1}', offset_acc, epoch+1)
             if error_ratios is not None:
                 for i, error_ratio in enumerate(error_ratios):
                     if i+1 in config.future_offset:
@@ -211,93 +287,67 @@ def train_model(model, train_dataloader, validation_dataloader, test_dataloader,
                     if i+1 in config.future_offset:
                         writer.add_scalar(f'Error Trend/validation_offset_{i+1}', error_trend, epoch+1)
 
-
         epochEndTime = time.time()
         print(f"Epoch {epoch+1}/{config.epoch}, train Loss: {avg_loss:.6f} completed in {epochEndTime - epochStartTime:.2f} seconds")
 
     elapsedTime = time.time() - startTime
     print(f"Training completed in {elapsedTime:.2f} seconds")
 
-    test_loss, test_accuracy, test_accuracy_ud, test_accuracies, error_ratios, error_trends = validate_model(model, test_dataloader, freqs_cis, config)
+    train_targets = extract_targets(train_dataloader)
+    test_preds, test_targets = collect_predictions(model, test_dataloader, config, freqs_cis=freqs_cis)
+    test_metrics = compute_metrics(
+        preds=test_preds,
+        targets=test_targets,
+        offsets=config.future_offset,
+        error_threshold=config.error_threshold,
+        train_targets=train_targets,
+    )
+    test_loss, test_accuracy, test_accuracy_ud, test_accuracies, error_ratios, error_trends = (
+        _legacy_metrics_from_arrays(test_preds, test_targets, config.error_threshold)
+    )
+    print(format_eval_summary(test_metrics, title=f"Test Evaluation ({effective_split_mode})"))
     print(f"Test Loss: {test_loss:.6f}, Test Accuracy: {test_accuracy:.2f}, Test Accuracy (UD): {torch.tensor(test_accuracy_ud).mean():.2f}")
+
     if writer:
         writer.add_scalar('Loss/test', test_loss, config.epoch)
         writer.add_scalar('Accuracy/test', test_accuracy, config.epoch)
+        for k in test_metrics['offsets']:
+            m = test_metrics['per_offset'][str(k)]
+            writer.add_scalar(f'MSE/test_offset_{k}', m['mse'], config.epoch)
+            writer.add_scalar(f'MAE/test_offset_{k}', m['mae'], config.epoch)
+            writer.add_scalar(f'DirectionalAccuracy/test_offset_{k}', m['directional_accuracy'], config.epoch)
+            if m['persistence_skill_score'] is not None:
+                writer.add_scalar(f'SkillScore/persistence_offset_{k}', m['persistence_skill_score'], config.epoch)
         if test_accuracy_ud is not None:
             for i, test_acc in enumerate(test_accuracy_ud):
-                writer.add_scalar(f'Accuracy/test_ud', test_acc, i+1)
+                writer.add_scalar('Accuracy/test_ud', test_acc, i+1)
         if test_accuracies is not None:
             for i, test_acc in enumerate(test_accuracies):
-                writer.add_scalar(f'Accuracy/test_offset', test_acc, i+1)
+                writer.add_scalar('Accuracy/test_offset', test_acc, i+1)
         if error_ratios is not None:
             for i, error_ratio in enumerate(error_ratios):
-                writer.add_scalar(f'Error Ratio/test_offset', error_ratio, i+1)
+                writer.add_scalar('Error Ratio/test_offset', error_ratio, i+1)
         if error_trends is not None:
             for i, error_trend in enumerate(error_trends):
-                writer.add_scalar(f'Error Trend/test_offset', error_trend, i+1)
+                writer.add_scalar('Error Trend/test_offset', error_trend, i+1)
+
+    if effective_log_path:
+        append_run_log(
+            log_path=effective_log_path,
+            metrics=test_metrics,
+            config=config,
+            split_mode=effective_split_mode,
+            split_name='test',
+            checkpoint=checkpoint_path,
+            extra={'train_loss_last': float(avg_loss), 'elapsed_seconds': float(elapsedTime)},
+        )
 
     return model, test_accuracy
 
+
 def validate_model(model, dataloader, freqs_cis, config):
-    model.eval()
-    total_loss = 0.0
-    total_accuracies = torch.zeros(max(config.future_offset), device=config.device)
-    total_error_ratios = torch.zeros(max(config.future_offset), device=config.device)
-    total_error_trends = torch.zeros(max(config.future_offset), device=config.device)
-    total_ud_accuracies = torch.zeros(max(config.future_offset), device=config.device)
-    batch_count = 0
-    input_target_idx = config.all_cols.index(config.target_cols[0])
-
-    inputs = []
-
-    with torch.no_grad():
-        for batch in dataloader:
-            input = batch['input'].to(config.device, dtype=torch.float32)
-            labels = batch['labels']
-            labels['price'] = labels['price'].to(config.device, dtype=torch.float32)
-
-            attention_mask = batch['attention_mask'].to(config.device)
-            is_positive = batch['is_positive'].to(config.device)
-
-            out_prices = model(input, freqs_cis=freqs_cis)
-            
-            inputs.append(input[:,-1,input_target_idx])
-
-            price_loss = F.mse_loss(
-                out_prices.view(-1),
-                labels['price'].view(-1),
-                reduction='mean'
-            )
-
-            predicted = out_prices.squeeze(-1)
-            target = labels['price'].squeeze(-1)
-
-            error_ratio = torch.abs(predicted - target) / (target + 1e-6)
-            total_error_ratios += error_ratio.mean(dim=0)
-            
-            total_error_trends += ((predicted - target) / (target + 1e-6)).mean(dim=0)
-
-            batch_accuracies = (error_ratio < config.error_threshold).float().mean(dim=0)
-            total_accuracies += batch_accuracies
-
-            if is_positive is not None:
-                batch_ud_accuracies = (is_positive == (predicted > 1)).float().mean(dim=0)
-                total_ud_accuracies += batch_ud_accuracies
-
-            total_loss += price_loss.item()
-            batch_count += 1
-
-
-    running_loss = total_loss / batch_count
-    
-    accuracies = (total_accuracies / batch_count).cpu().numpy() * 100
-    error_ratios = (total_error_ratios / batch_count).cpu().numpy() * 100
-    error_trends = (total_error_trends / batch_count).cpu().numpy() * 100
-    
-    running_accuracy_ud = (total_ud_accuracies / batch_count).cpu().numpy() * 100
-    running_accuracy = accuracies.mean()
-
-    return running_loss, running_accuracy, running_accuracy_ud, accuracies, error_ratios, error_trends
+    preds, targets = collect_predictions(model, dataloader, config, freqs_cis=freqs_cis)
+    return _legacy_metrics_from_arrays(preds, targets, config.error_threshold)
 
 if __name__ == "__main__":
     start = time.time()
@@ -329,26 +379,36 @@ if __name__ == "__main__":
             torch.backends.cudnn.benchmark = False
         setSeed(config.seed)
 
+    # Default split_mode='chronological' splits each symbol's time series by time with a
+    # purge/embargo gap. Set config.split_mode = 'cross_symbol' for cross-symbol generalization
+    # (datafiles[0]=train, datafiles[1]=val, datafiles[2]=test).
     train_dataloader, validation_dataloader, test_dataloader = load_data(
         paths=datafiles,
-        config=config
+        config=config,
     )
 
     print("Data loaded successfully")
+
+    model_save_path = os.path.join("model/trained", f"{datafiles[0].split('/')[-1].split('.')[0]}.pth")
 
     model = TransformerModel(config)
     model.to(config.device)
     model.train()
     trained_model, test_accuracy = train_model(
-        model, train_dataloader, validation_dataloader, test_dataloader, config, writer
+        model,
+        train_dataloader,
+        validation_dataloader,
+        test_dataloader,
+        config,
+        writer,
+        checkpoint_path=model_save_path,
     )
 
     # save model
-    model_save_path = os.path.join("model/trained", f"{datafiles[0].split('/')[-1].split('.')[0]}.pth")
     os.makedirs("model/trained", exist_ok=True)
     torch.save(trained_model.state_dict(), model_save_path)
     print(f"Model saved to {model_save_path}")
 
     writer.close()
 
-    print("Performance saved to performance.txt")
+    print(f"Structured metrics appended to {config.metrics_log_path} (performance.txt untouched)")

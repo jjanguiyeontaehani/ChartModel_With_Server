@@ -169,10 +169,9 @@ def retrieve_stock_list_from_db():
     return stock_list
 
 
-def train_model(train_file_paths, model_save_path, config: ModelConfig):
+def train_model(train_file_paths, model_save_path, config: ModelConfig, pre_split: bool = False):
     from model.train import train_model, load_data
     from model.transformer import TransformerModel
-    from data.preprocess import preprocessData
     from torch.utils.tensorboard import SummaryWriter
 
     symbol = train_file_paths[0].split('/')[-1].split('_')[0]
@@ -188,14 +187,23 @@ def train_model(train_file_paths, model_save_path, config: ModelConfig):
 
     train_dataloader, validation_dataloader, test_dataloader = load_data(
         paths=train_file_paths,
-        config=config
+        config=config,
+        pre_split=pre_split,
     )
 
     model = TransformerModel(config)
     model.to(config.device)
     model.train()
+    effective_split_mode = 'chronological' if pre_split else config.split_mode
     trained_model, test_accuracy = train_model(
-        model, train_dataloader, validation_dataloader, test_dataloader, config, writer
+        model,
+        train_dataloader,
+        validation_dataloader,
+        test_dataloader,
+        config,
+        writer,
+        split_mode=effective_split_mode,
+        checkpoint_path=model_save_path,
     )
 
     os.makedirs("model/trained", exist_ok=True)

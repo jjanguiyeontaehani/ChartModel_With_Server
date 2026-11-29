@@ -6,12 +6,16 @@ from celery import shared_task
 import pandas as pd
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
+_REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
+if _REPO_ROOT not in sys.path:
+    sys.path.append(_REPO_ROOT)
 
 from services.controller import fetch_stock_data, retrieve_stock_data_from_db, save_stock_data_to_csv, save_stock_data_to_db
 from services.controller import update_stock_datas
 from services.controller import train_model
 from repositories.models import Stock, StockData
 from model.config.config import ModelConfig
+from model.evaluate import split_dataframe_chronological
 from domain.services import predict_price
 
 config = ModelConfig()
@@ -57,11 +61,12 @@ def train_on_request(symbol):
         print(f"No data available for {symbol}. Skipping training.")
         return
     
-    train_data_dir = save_stock_data_to_csv(df, symbol, '1h', from_date, to_date, directory='data/raw')
-    valid_data_dir = save_stock_data_to_csv(df, 'QQQ', '1h', from_date, to_date, directory='data/raw')
-    test_data_dir = save_stock_data_to_csv(df, '^GSPC', '1h', from_date, to_date, directory='data/raw')
+    train_df, valid_df, test_df = split_dataframe_chronological(df, config)
+    train_data_dir = save_stock_data_to_csv(train_df, f'{symbol}_train', '1h', from_date, to_date, directory='data/raw')
+    valid_data_dir = save_stock_data_to_csv(valid_df, f'{symbol}_valid', '1h', from_date, to_date, directory='data/raw')
+    test_data_dir = save_stock_data_to_csv(test_df, f'{symbol}_test', '1h', from_date, to_date, directory='data/raw')
     model_save_path = f'model/trained/{symbol}_model.pth'
 
-    train_model([train_data_dir, valid_data_dir, test_data_dir], model_save_path, config)
+    train_model([train_data_dir, valid_data_dir, test_data_dir], model_save_path, config, pre_split=True)
 
     update_models()
