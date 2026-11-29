@@ -2,7 +2,7 @@
 
 Decoder-only Transformer로 미국 주식의 **1시간봉 종가 변화(로그 수익률)** 를 예측하고, 결과를 Django 웹 대시보드에 보여주는 프로젝트입니다.
 
-> **상태 요약**: P0~P5와 2차 개선(R1 버그·보안, R2 학습 품질, R3 속도) 이후 **실데이터로 학습한 적이 없습니다.** 합성 데이터 테스트만 통과한 상태이며, 예측 성능은 검증되지 않았습니다. 수정 이전의 `.pth` 체크포인트는 호환되지 않습니다(아래 "한계" 참고).
+> **상태 요약**: P0~P5, 2차 개선(R1 버그·보안, R2 학습 품질, R3 속도), 3차 구조 변경(인과 모델·dense loss·종목/시간 임베딩) 이후 **실데이터로 학습한 적이 없습니다.** 합성 데이터 테스트만 통과한 상태이며, 예측 성능은 검증되지 않았습니다. 수정 이전의 `.pth` 체크포인트는 호환되지 않습니다(아래 "한계" 참고).
 
 ## 데이터 흐름
 
@@ -15,8 +15,9 @@ yfinance ──► data/raw/<SYM>_1h_*.csv  (원본 OHLCV)
                    ▼  model/evaluate.py  시간순 분할 (train/val/test, purge gap ≥ max(future_offset))
         train 구간으로만 스케일러(피처 z-score, horizon별 타깃 std) 적합
                    │
-                   ▼  model/train.py     window_size 봉 → TransformerModel → k=1..max(offset) 로그수익률
-        model/trained/<name>.pth   (가중치 + config + 피처 목록 + 스케일러, format v2)
+                   ▼  model/train.py     window_size 봉 (+ 종목, 시간 피처) → 인과 TransformerModel
+                                         → 모든 위치 t에서 k=1..max(offset) 로그수익률 (학습: dense loss)
+        model/trained/<name>.pth   (가중치 + config + 피처 목록 + 스케일러 + 종목 vocab, format v3)
                    │
         ┌──────────┴───────────┐
         ▼                      ▼
@@ -86,6 +87,10 @@ python -m model.train --data data/raw/AAPL_1h_X.csv --config configs/example.tom
 | `amp` | false | bf16 autocast(CUDA용). 실학습 검증 전이라 기본 끔 |
 | `preload_to_device` | true | 데이터를 device 텐서로 한 번 올리고 인덱스로 윈도 슬라이싱. false면 torch DataLoader |
 | `debug_checks` | false | forward마다 NaN/Inf 검사(동기화 발생, 디버깅용) |
+| `dense_loss` / `min_context` / `dense_weighting` | true / 16 / `uniform` | 윈도의 모든 위치 t에서 손실 계산. 문맥이 16봉 미만인 앞쪽 위치는 제외(마지막 위치는 항상 포함), `linear`면 뒤쪽 위치 가중 |
+| `patch_len` | 1 | 1 = 봉마다 토큰(인과 Conv1d k=3). >1이면 봉 `patch_len`개를 한 토큰으로 묶음(`window_size`의 약수여야 함) |
+| `use_symbol_embedding` / `symbol_vocab` / `symbol_dropout` | true / None / 0.1 | 종목 임베딩. vocab은 `fit()`이 학습 종목(파일명 앞부분)으로 채워 체크포인트에 저장, 미등록 종목은 UNK(0). 학습 중 10%를 UNK로 바꿔 UNK 벡터도 학습 |
+| `use_time_features` / `calendar_timezone` | true / `America/New_York` | 시각(현지 시, 1h 미국 주식이면 세션 봉 번호 9~15)·요일 임베딩 + 직전 봉과의 간격 `log1p(시간)`(야간·주말·휴장) |
 
 ## 테스트
 
@@ -102,6 +107,7 @@ sh scripts/test.sh                       # POSIX (활성화된 환경 필요)
 ```
 
 - `tests/test_pipeline_smoke.py`: 합성 CSV → 전처리 → 학습 → 체크포인트 저장 → 로드 → 평가 → 예측 전체 경로.
+- `tests/test_causal_arch.py`: 인과성(conv 포함, t+1 이후 입력을 바꿔도 t 이하 출력 불변, 패치 모드 포함), dense 타깃 마스크(분할 끝 너머 제외, min_context), 마지막 위치 = 기존 추론 의미, 종목 UNK, NYSE 캘린더(야간·주말·추수감사절)에서 시간 피처, 체크포인트 v3 왕복·v2 거부, dense loss 학습 1 epoch.
 - `tests/test_training_quality.py`: early stopping·best 가중치 저장, warmup/cosine lr 값, weight decay 그룹, SDPA와 이전 attention의 수치 동일성, device 로더 = DataLoader, AMP 1 step, 다중 seed·walk-forward 집계.
 - Django 테스트: 차트 조회가 오늘 봉과 미래 예측 행을 포함하는지, `ModelStatus`(FK·`last_trained`·skill score), 환경변수 설정, 웹 학습 경로(`fit` 재사용).
 - `manage.py test`는 환경변수 없이도 실행됩니다(테스트 실행 시에만 개발용 기본 키·브로커 사용).
@@ -177,11 +183,13 @@ celery -A web_app worker -l info -P solo    # Windows는 -P solo 권장
 - **스케일러**: 피처 z-score와 타깃 표준편차를 **train 구간 행에만** 적합합니다(전 종목 합산).
 - **타깃**: `log(close_{t+k}/close_t) / train_std_k` (k=1..max(future_offset)), 출력층은 선형. 0이 곧 "변화 없음"이며 평가 시 `exp(out*std)`로 가격 비율로 되돌립니다.
 - **분할**: 종목별 시간순 `train/val/test = 0.7/0.15/0.15`, 경계에 `max(future_offset)`봉 이상의 purge gap. 윈도우가 분할/종목 경계를 넘지 않습니다.
-- **체크포인트(format v2)**: 가중치 + config + 피처 목록 + 스케일러를 한 파일에 저장. 구형(state_dict만 있는) `.pth`는 `IncompatibleCheckpointError`로 거부됩니다.
+- **체크포인트(format v3)**: 가중치 + config + 피처 목록 + 스케일러 + 종목 vocab + 구조 플래그(`architecture`)를 한 파일에 저장. 구형(state_dict만 있는) `.pth`와 v2(양방향 attention, 다음 봉을 보던 대칭 Conv1d)는 `IncompatibleCheckpointError`로 거부됩니다. v2 가중치는 텐서 모양은 맞지만 인과 모델에 넣으면 출력이 조용히 달라지므로 임베딩을 끈 채로 불러오지 않고 재학습을 요구합니다.
 - **예측 저장**: 실제 봉과 예측 봉을 `(stock, time)` 유일 키로 같은 테이블에 저장(`is_predicted`, `horizon`, `model_version`). 새 예측은 그 종목의 이전 예측을 지우고 다시 쓰며, 실제 봉이 들어오면 예측을 덮어씁니다. 예측 시각은 `data/trading_calendar.py`(주말, NYSE 휴장, 조기 폐장)로 만듭니다.
 - **Celery**: `update_models`는 종목별 `try/except`로 실패를 격리하고 종목별 결과 dict를 반환합니다.
-- **Attention**: `F.scaled_dot_product_attention` 사용(마스크는 기존과 같이 True = 가림). 학습/추론은 마스크 없이 윈도 안에서 양방향입니다. 모든 key가 가려진 행은 이전 구현에서 NaN이었고, SDPA에서는 유한값이 나옵니다(현재 경로에서는 발생하지 않음).
-- **속도**: loss는 device 텐서로 누적해 epoch당 한 번만 `.item()`. 합성 데이터 CPU 측정(4 threads, 128/256/2층, window 100, 샘플 3788개): 학습 약 144 → 147 samples/s, 데이터 공급만 약 34만 → 32만 samples/s로 CPU에서는 차이가 거의 없습니다(행렬 연산이 지배적). GPU에서의 효과(동기화·H2D 복사 제거)는 측정하지 않았습니다.
+- **인과 모델**: attention은 항상 causal(`F.scaled_dot_product_attention(is_causal=True)`, 추가 마스크가 오면 causal 마스크와 합침, 마스크 규약은 True = 가림). 입력 Conv1d(k=3)는 왼쪽만 0으로 채워 위치 t가 t-2..t만 봅니다. 따라서 모든 위치의 출력이 "그 봉에서 낸 예측"이 됩니다.
+- **Dense loss**: 학습 시 출력층을 모든 위치에 적용하고, 위치 t의 타깃 `log(close_{t+k}/close_t)/train_std_k`를 분할 배열마다 미리 계산합니다(행별 타깃 + `t+k < 분할 길이` 마스크, 윈도 인덱스로 슬라이싱). 분할 끝을 넘는 타깃은 마스크로 빠지므로 purge gap 너머를 보지 않습니다. 손실 = 마스크·위치 가중 평균 MSE. **val 목표 지표, 평가, 예측은 기존처럼 마지막 위치만** 쓰므로 지표 의미는 같고, train loss(dense)와 val 값은 직접 비교할 수 없습니다.
+- **종목·시간 임베딩**: 토큰 임베딩에 종목 벡터, 시각·요일 벡터, 간격 선형 투영을 더합니다. 시간 피처는 봉 시각만으로 계산하며(`data/features.py::calendar_features`, 미리 알 수 있는 값), 분할 배열의 첫 봉은 직전 봉이 없어 그 구간 간격의 중앙값을 씁니다. 추론은 전체 이력에서 계산한 뒤 마지막 윈도를 잘라 첫 봉도 실제 간격을 씁니다. 웹 예측(`tasks.update_symbol_prediction`, `domain.services.predict_price`)은 종목과 봉 시각을 모델에 넘기고, 웹 학습은 해당 종목 하나로 vocab을 만듭니다.
+- **속도**: loss는 device 텐서로 누적해 epoch당 한 번만 `.item()`. 합성 데이터 CPU 측정(4 threads, 기본 128/256/2층, window 100, 학습 샘플 1894개, 같은 시점에 번갈아 실행): 3차 변경 전 약 148~154 → 후 약 143~145 samples/s(dropout 0.2, 약 -4%), dropout 0이면 약 275 → 246~256(약 -9%, dense 타깃 gather·임베딩 비용). `patch_len=4`는 약 647 samples/s. 이 CPU에서는 attention dropout(B·H·T·T 난수)이 step 시간을 크게 차지합니다. GPU는 측정하지 않았습니다.
 
 ## 한계 / 미검증 사항
 
@@ -189,6 +197,6 @@ celery -A web_app worker -l info -P solo    # Windows는 -P solo 권장
 - **구형 체크포인트 비호환**: git에 남아 있는 `web_app/model/trained/{AAPL,GOOGL}_model.pth`는 구형(v1) 형식이라 로더가 거부합니다. 재학습이 필요하며, 이 두 파일은 호환성 때문에 아직 추적 상태입니다(`.gitignore`의 신규 `*.pth` 무시 규칙은 이미 추적 중인 파일에 적용되지 않음).
 - 캘린더에 없는 임시 휴장, 장전/장후 거래는 반영하지 않습니다. 1시간봉 라벨은 정시로 내린 09:00~15:00 ET입니다.
 - 주기적(매시간) 예측 갱신, 웹 UI에서의 학습 요청, 학습의 별도 프로세스 분리는 미구현입니다.
-- 새 기본값(모델 크기, lr, weight decay, patience)은 데이터 규모로 정한 값이며 실데이터로 튜닝하지 않았습니다.
+- 새 기본값(모델 크기, lr, weight decay, patience)은 데이터 규모로 정한 값이며 실데이터로 튜닝하지 않았습니다. 3차 구조 변경 기본값(`dense_loss`, `min_context=16`, 종목·시간 임베딩 켬, `symbol_dropout=0.1`, `patch_len=1`)도 실데이터 효과는 검증하지 않았습니다.
 - 기본 `epoch=100`과 기본 모델 크기는 실데이터에서 튜닝된 값이 아닙니다.
 - 의존성 락(`uv.lock`)은 torch CUDA 13.0 빌드를 가리킵니다.

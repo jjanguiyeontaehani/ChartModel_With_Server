@@ -299,6 +299,24 @@ class UpdateModelsTests(TestCase):
         update_all.assert_not_called()
         update_all.delay.assert_not_called()
 
+    def test_prediction_passes_symbol_and_bar_times_to_model(self):
+        cfg = tiny_config(symbol_vocab=['BBB'])
+        write_tiny_checkpoint(os.path.join(self.dir, 'BBB_model.pth'), cfg)
+        save_stock_data_to_db('BBB', synthetic_bars(required_history_bars(cfg), seed=6), config=cfg)
+        seen = {}
+        orig_forward = TransformerModel.forward
+
+        def spy(model, x, *args, **kwargs):
+            seen.update(symbol=kwargs.get('symbol'), calendar=kwargs.get('calendar'))
+            return orig_forward(model, x, *args, **kwargs)
+
+        with mock.patch.object(TransformerModel, 'forward', spy):
+            self.assertEqual(tasks.update_symbol_prediction('BBB')['status'], 'ok')
+        self.assertEqual(seen['symbol'].cpu().tolist(), [1])  # 'BBB' is vocab entry 0 -> index 1 (0 = UNK)
+        cal = seen['calendar'][0].cpu().numpy()
+        self.assertEqual(cal.shape, (cfg.window_size, 3))
+        self.assertTrue(set(cal[:, 0].tolist()) <= set(range(9, 16)))  # 1h NYSE session hours (ET)
+
     def test_predict_for_symbol_task_runs_eagerly(self):
         write_tiny_checkpoint(os.path.join(self.dir, 'BBB_model.pth'), self.cfg)
         save_stock_data_to_db('BBB', synthetic_bars(required_history_bars(self.cfg), seed=2), config=self.cfg)

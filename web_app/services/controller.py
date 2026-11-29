@@ -318,6 +318,8 @@ def train_model(train_file_paths, model_save_path, config: ModelConfig, pre_spli
         pre_split=pre_split,
         split_mode='chronological' if pre_split else config.split_mode,
         writer_factory=writer_factory,
+        # every training CSV is this symbol: the checkpoint's symbol vocab is [symbol] (+ UNK)
+        symbols=[symbol] * len(train_file_paths),
     )
     selected = result['selected']
     test_agg = selected['test_metrics']['aggregate']

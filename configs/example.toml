@@ -16,3 +16,9 @@ seed = 218
 # device = "cpu"            # default: cuda if available, else cpu
 # split_ratios = [0.7, 0.15, 0.15]
 # metrics_log_path = "runs/metrics.jsonl"
+# --- architecture (causal model) ---
+# dense_loss = true             # loss on every position (false = last position only)
+# min_context = 16              # skip positions with fewer bars of context
+# patch_len = 1                 # >1: patch tokens of patch_len bars (must divide window_size)
+# use_symbol_embedding = true   # symbol_vocab is filled from training file names by fit()
+# use_time_features = true      # hour / day-of-week embeddings + log gap since previous bar

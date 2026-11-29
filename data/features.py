@@ -282,6 +282,83 @@ def log_return_targets(close: np.ndarray, window_size: int, horizon: int) -> np.
     return np.log(close[t[:, None] + k[None, :]] / close[t][:, None])
 
 
+def dense_log_return_targets(close: np.ndarray, horizon: int) -> tuple[np.ndarray, np.ndarray]:
+    """Per-ROW targets for the dense (all-position) loss of one split array.
+
+    Returns ``(log_returns, valid)``, both ``(n_rows, horizon)``: ``log_returns[r, k-1] =
+    log(close[r+k] / close[r])`` and ``valid[r, k-1] = r + k < n_rows``. ``close`` must be exactly one
+    split slice, so a target never reaches past the split end (into the purge gap / next split);
+    invalid entries are 0 and must be masked out of the loss.
+    """
+    close = np.asarray(close, dtype=np.float64)
+    n, horizon = len(close), int(horizon)
+    if n == 0:
+        return np.empty((0, horizon)), np.empty((0, horizon), dtype=bool)
+    r = np.arange(n)[:, None]
+    k = np.arange(1, horizon + 1)[None, :]
+    valid = (r + k) < n
+    fut = close[np.minimum(r + k, n - 1)]
+    return np.where(valid, np.log(fut / close[:, None]), 0.0), valid
+
+
+# ---------------------------------------------------------------------------
+# Calendar (time) features and symbols -- known in advance, no leakage
+# ---------------------------------------------------------------------------
+
+CALENDAR_FEATURES = ('hour', 'dow', 'log_gap_hours')  # columns of calendar_features()
+NUM_HOURS = 24
+NUM_DOWS = 7
+
+
+def calendar_features(dates, timezone: str = 'America/New_York') -> np.ndarray:
+    """``(n, 3)`` float32 ``[hour_of_day, day_of_week, log1p(hours since previous bar)]``.
+
+    ``dates`` are bar timestamps (naive = UTC, the convention of ``build_feature_frame``; or unix
+    seconds). Hour/day are taken in ``timezone`` (exchange local time, DST-aware), so for 1h US
+    equity bars the hour is the session bar index (09..15). The gap captures overnight / weekend /
+    holiday breaks; the first row has no previous bar and gets the series' median gap.
+    Only the bar's own timestamp and the previous one are used.
+    """
+    values = np.asarray(dates)
+    if values.size == 0:
+        return np.empty((0, len(CALENDAR_FEATURES)), dtype=np.float32)
+    if np.issubdtype(values.dtype, np.number):
+        ts = pd.to_datetime(values.astype('float64') * 1e9, utc=True)
+    else:
+        ts = pd.to_datetime(pd.Series(values), utc=True)
+    ts = pd.DatetimeIndex(ts)
+    local = ts.tz_convert(timezone)
+    ns = ts.asi8.astype(np.float64)
+    gap_h = np.empty(len(ns))
+    gap_h[1:] = np.diff(ns) / 3.6e12
+    gap_h[0] = np.median(gap_h[1:]) if len(ns) > 1 else 1.0
+    gap_h = np.clip(gap_h, 0.0, None)
+    return np.column_stack([
+        np.asarray(local.hour, dtype=np.float64),
+        np.asarray(local.dayofweek, dtype=np.float64),
+        np.log1p(gap_h),
+    ]).astype(np.float32)
+
+
+UNK_SYMBOL_INDEX = 0
+
+
+def symbol_from_path(path) -> str:
+    """``data/raw/AAPL_1h_2024-01-01_2024-12-31.csv`` -> ``'AAPL'`` (web app / fetcher file naming)."""
+    import os
+    return os.path.basename(str(path)).split('_')[0].split('.')[0]
+
+
+def symbol_index(symbol, vocab) -> int:
+    """Embedding index of ``symbol``: ``vocab.index(symbol) + 1``; unknown / None -> UNK (0)."""
+    if symbol is None or not vocab:
+        return UNK_SYMBOL_INDEX
+    try:
+        return list(vocab).index(str(symbol)) + 1
+    except ValueError:
+        return UNK_SYMBOL_INDEX
+
+
 def log_returns_to_ratios(log_returns):
     return np.exp(np.asarray(log_returns, dtype=np.float64))
 
@@ -401,8 +478,11 @@ def prepare_inference_window(df: pd.DataFrame, config, preprocessor: FeaturePrep
         )
     window = frame.iloc[-config.window_size:]
     x = preprocessor.transform_features(window[list(config.feature_cols)].to_numpy())
+    # Calendar features on the whole frame first, so the window's first bar still has its true gap.
+    cal = calendar_features(frame['Date'].to_numpy(), getattr(config, 'calendar_timezone', 'America/New_York'))
     return {
         'input': x[None, :, :],
+        'calendar': cal[-config.window_size:][None, :, :],
         'last_close': float(window['close'].iloc[-1]),
         'last_date': pd.Timestamp(window['Date'].iloc[-1]),
     }

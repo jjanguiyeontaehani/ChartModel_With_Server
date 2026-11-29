@@ -18,13 +18,17 @@ from torch.utils.tensorboard import SummaryWriter
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
 from model.config.config import ModelConfig, load_config
-from data.features import FeaturePreprocessor, log_return_targets, log_returns_to_ratios
+from data.features import (
+    FeaturePreprocessor, calendar_features, dense_log_return_targets, log_return_targets,
+    log_returns_to_ratios, symbol_from_path, symbol_index,
+)
 from data.preprocess import preprocessData, preprocess_chronological
 from model.checkpoint import save_checkpoint
 from model.evaluate import (
     aggregate_run_metrics,
     append_aggregate_log,
     append_run_log,
+    batch_model_kwargs,
     collect_predictions,
     compute_metrics,
     extract_targets,
@@ -35,19 +39,21 @@ from model.transformer import RMSNorm, TransformerModel, precompute_freqs_cis
 _USE_CONFIG_LOG_PATH = object()
 
 def collate_fn_global(batch, config):
-    x, y_norm, y_ratio, target_scale = zip(*batch)
-
-    x = torch.stack(x)
-    y_norm = torch.stack(y_norm)
-    y_ratio = torch.stack(y_ratio)
+    x, y_norm, y_ratio, target_scale, symbol, calendar, dense_t, dense_m = zip(*batch)
 
     return {
-        'input': x,
+        'input': torch.stack(x),
+        # (B,) symbol vocab index (0 = UNK) and (B, W, 3) calendar features (hour, dow, log gap)
+        'symbol': torch.stack(symbol),
+        'calendar': torch.stack(calendar),
         'labels': {
             # training target: log(close_{t+k}/close_t) / train_std_k  (k = 1..max(future_offset))
-            'target': y_norm,
+            'target': torch.stack(y_norm),
             # true future price ratio close_{t+k}/close_t, used by evaluation metrics/baselines
-            'price': y_ratio,
+            'price': torch.stack(y_ratio),
+            # dense loss: the same normalized targets at every token end (B, tokens, H) + validity mask
+            'dense_target': torch.stack(dense_t),
+            'dense_mask': torch.stack(dense_m),
         },
         # per-horizon train std; collect_predictions uses it to turn outputs back into log returns
         'target_scale': target_scale[0],
@@ -60,9 +66,15 @@ class PreprocessedDataset(Dataset):
     Features are scaled with the train-fitted ``preprocessor``; targets are log returns normalized
     by the preprocessor's per-horizon train std. Sample ``s`` uses rows ``[s, s + window_size)``
     and targets ``log(close[t+k] / close[t])`` with ``t = s + window_size - 1``.
+
+    Dense targets: per-row normalized targets ``dense_targets_norm[r]`` (+ ``dense_valid[r]``, False
+    when ``r + k`` is past the end of THIS split array) are precomputed once; a sample's dense targets
+    are the rows at its token ends (``s + token_ends``). The last token end is ``t``, so the last
+    dense target equals the classic target. ``symbol`` (e.g. ``'AAPL'``) is mapped through
+    ``config.symbol_vocab`` (unknown -> UNK 0); calendar features come from the Date column.
     """
 
-    def __init__(self, path, config, preprocessor: FeaturePreprocessor):
+    def __init__(self, path, config, preprocessor: FeaturePreprocessor, symbol: str | None = None):
         self.config = config
         self.window_size = config.window_size
         self.horizon = int(max(config.future_offset))
@@ -88,17 +100,44 @@ class PreprocessedDataset(Dataset):
         self.ratios = log_returns_to_ratios(self.log_returns).astype(np.float32)
         self.target_scale = torch.tensor(preprocessor.target_std, dtype=torch.float32)
 
+        self.symbol = symbol
+        self.symbol_idx = symbol_index(symbol, getattr(config, 'symbol_vocab', None))
+        self.calendar = calendar_features(arr[:, 0], getattr(config, 'calendar_timezone', 'America/New_York'))
+        dense_lr, self.dense_valid = dense_log_return_targets(self.close, self.horizon)
+        self.dense_targets_norm = preprocessor.normalize_targets(dense_lr)
+        patch = int(getattr(config, 'patch_len', 1))
+        self.token_ends = np.arange(patch - 1, self.window_size, patch)
+
     def __len__(self):
         return len(self.log_returns)
 
     def __getitem__(self, idx):
         x = torch.from_numpy(self.features[idx:idx + self.window_size])
+        rows = idx + self.token_ends
         return (
             x,
             torch.from_numpy(self.targets_norm[idx]),
             torch.from_numpy(self.ratios[idx]),
             self.target_scale,
+            torch.tensor(self.symbol_idx, dtype=torch.long),
+            torch.from_numpy(self.calendar[idx:idx + self.window_size]),
+            torch.from_numpy(self.dense_targets_norm[rows]),
+            torch.from_numpy(self.dense_valid[rows]),
         )
+
+
+def default_symbols(paths) -> list:
+    """One symbol per data path from its file name (``symbol_from_path``); None for a None path."""
+    return [symbol_from_path(p) if p else None for p in paths]
+
+
+def training_symbol_vocab(paths, symbols=None, pre_split: bool = False, split_mode=None) -> list:
+    """Symbol vocab = sorted symbols that contribute TRAINING rows (cross_symbol / pre_split: the
+    first path only, so a held-out test symbol stays UNK)."""
+    symbols = default_symbols(paths) if symbols is None else list(symbols)
+    if pre_split or split_mode == 'cross_symbol':
+        symbols = symbols[:1]
+    return sorted({str(s) for s in symbols if s})
 
 
 def get_preprocessor(dataloader) -> FeaturePreprocessor:
@@ -129,21 +168,34 @@ class DeviceBatchLoader:
         parts = list(dataset.datasets) if isinstance(dataset, ConcatDataset) else [dataset]
         window = int(config.window_size)
 
-        feats, starts, targets, ratios = [], [], [], []
+        def f32(a):
+            return torch.from_numpy(np.ascontiguousarray(a, dtype=np.float32))
+
+        feats, starts, targets, ratios, cals, symbols, dense_t, dense_m = [], [], [], [], [], [], [], []
         row_offset = 0
         for ds in parts:
-            feats.append(torch.from_numpy(np.ascontiguousarray(ds.features, dtype=np.float32)))
+            feats.append(f32(ds.features))
             starts.append(torch.arange(len(ds), dtype=torch.long) + row_offset)
-            targets.append(torch.from_numpy(np.ascontiguousarray(ds.targets_norm, dtype=np.float32)))
-            ratios.append(torch.from_numpy(np.ascontiguousarray(ds.ratios, dtype=np.float32)))
+            targets.append(f32(ds.targets_norm))
+            ratios.append(f32(ds.ratios))
+            cals.append(f32(ds.calendar))
+            symbols.append(torch.full((len(ds),), int(ds.symbol_idx), dtype=torch.long))
+            # per-row dense targets; validity is per series (split array), never across parts
+            dense_t.append(f32(ds.dense_targets_norm))
+            dense_m.append(torch.from_numpy(np.ascontiguousarray(ds.dense_valid, dtype=bool)))
             row_offset += ds.features.shape[0]
 
         self.features = torch.cat(feats).to(self.device)
         self.starts = torch.cat(starts).to(self.device)
         self.targets = torch.cat(targets).to(self.device)
         self.ratios = torch.cat(ratios).to(self.device)
+        self.calendar = torch.cat(cals).to(self.device)
+        self.symbols = torch.cat(symbols).to(self.device)
+        self.dense_targets = torch.cat(dense_t).to(self.device)
+        self.dense_valid = torch.cat(dense_m).to(self.device)
         self.target_scale = parts[0].target_scale.to(self.device)
         self.window_offsets = torch.arange(window, device=self.device)
+        self.token_ends = torch.as_tensor(parts[0].token_ends, dtype=torch.long, device=self.device)
 
     def __len__(self):
         return math.ceil(len(self.starts) / self.batch_size)
@@ -156,10 +208,17 @@ class DeviceBatchLoader:
             order = torch.arange(n, device=self.device)
         for i in range(0, n, self.batch_size):
             idx = order[i:i + self.batch_size]
-            rows = self.starts[idx].unsqueeze(1) + self.window_offsets  # (B, W)
+            start = self.starts[idx].unsqueeze(1)
+            rows = start + self.window_offsets  # (B, W)
+            dense_rows = start + self.token_ends  # (B, tokens)
             yield {
                 'input': self.features[rows],
-                'labels': {'target': self.targets[idx], 'price': self.ratios[idx]},
+                'symbol': self.symbols[idx],
+                'calendar': self.calendar[rows],
+                'labels': {
+                    'target': self.targets[idx], 'price': self.ratios[idx],
+                    'dense_target': self.dense_targets[dense_rows], 'dense_mask': self.dense_valid[dense_rows],
+                },
                 'target_scale': self.target_scale,
             }
 
@@ -180,7 +239,7 @@ def _make_loader(dataset, config, collator, train: bool):
 
 def load_data(paths, config, split_mode=None, pre_split=False, preprocessed_dir='data/preprocessed',
               preprocessor: FeaturePreprocessor | None = None, fold: int | None = None,
-              n_folds: int | None = None):
+              n_folds: int | None = None, symbols: list | None = None):
     """Build (train_dl, valid_dl, test_dl) for chronological or cross-symbol evaluation.
 
     - ``split_mode='chronological'`` (default): features are built per symbol CSV (warm-up rows
@@ -198,6 +257,9 @@ def load_data(paths, config, split_mode=None, pre_split=False, preprocessed_dir=
     split arrays only, unless an already-fitted ``preprocessor`` (e.g. from a checkpoint) is given,
     in which case it is reused as-is. It is attached to every returned loader as ``.preprocessor``.
     Loaders are ``DeviceBatchLoader`` when ``config.preload_to_device`` (default), else DataLoader.
+
+    ``symbols``: one symbol name per path (default: ``symbol_from_path``, i.e. the file name prefix
+    ``AAPL_1h_....csv`` -> ``AAPL``); mapped through ``config.symbol_vocab`` (unknown -> UNK).
     """
     mode = split_mode or config.split_mode
     if mode not in ('chronological', 'cross_symbol'):
@@ -205,6 +267,9 @@ def load_data(paths, config, split_mode=None, pre_split=False, preprocessed_dir=
     n_folds = int(config.walk_forward_folds if n_folds is None else n_folds)
 
     collator = partial(collate_fn_global, config=config)
+    symbols = default_symbols(paths) if symbols is None else list(symbols)
+    if len(symbols) != len(paths):
+        raise ValueError(f"Expected one symbol per path ({len(paths)}), got {len(symbols)}")
 
     if pre_split or mode == 'cross_symbol':
         if len(paths) != 3:
@@ -216,6 +281,7 @@ def load_data(paths, config, split_mode=None, pre_split=False, preprocessed_dir=
             raise ValueError("walk-forward folds require split_mode='chronological' without pre_split")
         npy_paths = preprocessData(paths, config, preprocessed_dir=preprocessed_dir)
         split_arrays = [[np.load(p)] for p in npy_paths]
+        split_symbols = [[sym] for sym in symbols]
     else:
         if not paths:
             raise ValueError("paths must contain at least one symbol CSV in chronological split mode")
@@ -223,13 +289,15 @@ def load_data(paths, config, split_mode=None, pre_split=False, preprocessed_dir=
             paths, config, preprocessed_dir=preprocessed_dir, fold=fold, n_folds=n_folds,
         )
         split_arrays = [[np.load(sym[i]) for sym in sym_npy_tuples] for i in range(3)]
+        split_symbols = [symbols] * 3
 
     if preprocessor is None:
         preprocessor = FeaturePreprocessor.fit(split_arrays[0], config)  # train split rows only
 
     dataloaders = []
     for split_idx, arrays in enumerate(split_arrays):
-        datasets = [PreprocessedDataset(arr, config, preprocessor) for arr in arrays]
+        datasets = [PreprocessedDataset(arr, config, preprocessor, symbol=sym)
+                    for arr, sym in zip(arrays, split_symbols[split_idx])]
         combined = datasets[0] if len(datasets) == 1 else ConcatDataset(datasets)
         dl = _make_loader(combined, config, collator, train=(split_idx == 0))
         dl.preprocessor = preprocessor
@@ -249,7 +317,7 @@ def param_groups(model: nn.Module, weight_decay: float) -> list[dict]:
     """AdamW groups: weight matrices decay; biases, norm weights and embedding tables do not.
 
     The Conv1d input projection is a weight matrix (ndim 3) and decays like the Linear layers;
-    the model has no ``nn.Embedding`` lookup tables today, but they would be excluded too.
+    the symbol / hour / day-of-week ``nn.Embedding`` tables are excluded.
     """
     decay, no_decay = [], []
     for _, module in model.named_modules():
@@ -305,11 +373,49 @@ def _autocast(config):
     return torch.autocast(device_type=device_type, dtype=torch.bfloat16, enabled=bool(config.amp))
 
 
+def dense_position_weights(config, window_size: int, patch_len: int = 1, device=None) -> torch.Tensor:
+    """(tokens,) loss weight per token: 0 for tokens ending before ``min_context`` bars of context
+    (the last token is always kept), then 1 (``'uniform'``) or proportional to context (``'linear'``)."""
+    ends = torch.arange(patch_len - 1, window_size, patch_len, device=device)
+    context = (ends + 1).float()
+    w = torch.ones_like(context) if config.dense_weighting == 'uniform' else context / context[-1]
+    keep = context >= min(float(config.min_context), float(context[-1]))
+    return w * keep
+
+
+def dense_mse_loss(out_all, dense_target, dense_mask, position_weights) -> torch.Tensor:
+    """Masked weighted mean of squared errors over (sample, token, horizon). ``dense_mask`` drops
+    targets past the split end; ``position_weights`` drops / weights tokens (min_context)."""
+    w = dense_mask.to(out_all.dtype) * position_weights.view(1, -1, 1).to(out_all.dtype)
+    sq = (out_all - dense_target) ** 2
+    return (sq * w).sum() / w.sum().clamp_min(1e-12)
+
+
+def compute_loss(model, batch, freqs_cis, config, device):
+    """Training loss: dense masked MSE over all positions (``config.dense_loss`` and the batch has
+    dense targets), else last-position MSE (the evaluation objective)."""
+    input = batch['input'].to(device, dtype=torch.float32, non_blocking=True)
+    labels = batch['labels']
+    kwargs = batch_model_kwargs(batch, device)
+    dense = bool(getattr(config, 'dense_loss', False)) and 'dense_target' in labels
+    with _autocast(config):
+        out = model(input, freqs_cis=freqs_cis, return_all=dense, **kwargs)
+    if dense:
+        target = labels['dense_target'].to(device, dtype=torch.float32, non_blocking=True)
+        mask = labels['dense_mask'].to(device, non_blocking=True)
+        pw = dense_position_weights(config, input.size(1), int(getattr(config, 'patch_len', 1)), device=device)
+        return dense_mse_loss(out.float(), target, mask, pw)
+    targets = labels['target'].to(device, dtype=torch.float32, non_blocking=True)
+    # Linear head predicts std-normalized log returns for horizons 1..max(offset); the loss is
+    # computed in fp32 even under bf16 autocast.
+    return F.mse_loss(out.float().reshape(-1), targets.reshape(-1), reduction='mean')
+
+
 def train_one_epoch(model, train_dataloader, optimizer, freqs_cis, config, scheduler=None):
     """One pass with one optimizer step per batch (``scheduler.step()`` after each step if given).
 
     The loss is accumulated as a detached device tensor and read with ``.item()`` once per epoch
-    (no per-step host sync). Returns the mean batch loss.
+    (no per-step host sync). Returns the mean batch loss (dense loss when ``config.dense_loss``).
     """
     model.train()
     device = torch.device(config.device)
@@ -317,18 +423,10 @@ def train_one_epoch(model, train_dataloader, optimizer, freqs_cis, config, sched
     batch_count = 0
 
     for batch in train_dataloader:
-        input = batch['input'].to(device, dtype=torch.float32, non_blocking=True)
-        targets = batch['labels']['target'].to(device, dtype=torch.float32, non_blocking=True)
-
-        # attention_mask is intentionally not passed (bidirectional attention inside the window):
-        # every sample is exactly window_size long (no padding), the window holds only past bars
-        # and the targets are strictly after it, and evaluation/predict.py also run without a mask.
+        # Attention is causal inside the model (no attention_mask needed): every sample is exactly
+        # window_size long (no padding) and token t only sees bars <= t.
         optimizer.zero_grad(set_to_none=True)
-        with _autocast(config):
-            out = model(input, freqs_cis=freqs_cis)
-        # Linear head predicts std-normalized log returns for horizons 1..max(offset); the loss is
-        # computed in fp32 even under bf16 autocast.
-        loss = F.mse_loss(out.float().reshape(-1), targets.reshape(-1), reduction='mean')
+        loss = compute_loss(model, batch, freqs_cis, config, device)
 
         loss.backward()
         if config.grad_clip and config.grad_clip > 0:
@@ -344,8 +442,9 @@ def train_one_epoch(model, train_dataloader, optimizer, freqs_cis, config, sched
 
 
 def evaluate_objective(model, dataloader, freqs_cis, config) -> float:
-    """Validation value of the TRAINING objective: MSE of std-normalized log returns over all
-    samples and horizons (same quantity as the train loss, sample-weighted, no dropout).
+    """Validation objective: LAST-position MSE of std-normalized log returns over all samples and
+    horizons (sample-weighted, no dropout). With ``dense_loss`` the train loss also covers earlier
+    positions, so train and val values are not directly comparable; selection uses this one.
     Used for best-checkpoint selection, early stopping and the 'plateau' scheduler."""
     model.eval()
     device = torch.device(config.device)
@@ -356,7 +455,7 @@ def evaluate_objective(model, dataloader, freqs_cis, config) -> float:
             input = batch['input'].to(device, dtype=torch.float32, non_blocking=True)
             targets = batch['labels']['target'].to(device, dtype=torch.float32, non_blocking=True)
             with _autocast(config):
-                out = model(input, freqs_cis=freqs_cis)
+                out = model(input, freqs_cis=freqs_cis, **batch_model_kwargs(batch, device))
             sse += ((out.float() - targets.reshape(out.shape)) ** 2).sum(dtype=torch.float64)
             count += targets.numel()
     if count == 0:
@@ -564,6 +663,7 @@ def fit(
     metrics_log_path=_USE_CONFIG_LOG_PATH,
     preprocessed_dir='data/preprocessed',
     writer_factory=None,
+    symbols=None,
 ):
     """Full training entry point: ``walk_forward_folds`` x ``num_seeds`` runs of ``train_model``.
 
@@ -575,6 +675,9 @@ def fit(
 
     Returns a dict: ``runs`` (per-run summaries), ``summary`` (aggregate or None), ``selected``
     (the saved run's summary incl. ``test_metrics``) and ``checkpoint_path``.
+
+    ``symbols`` (one per path, default from file names) feed the symbol embedding; when
+    ``config.symbol_vocab`` is None it is set to the training symbols (saved in the checkpoint).
     """
     effective_split_mode = split_mode or ('chronological' if pre_split else config.split_mode)
     effective_log_path = (
@@ -583,6 +686,9 @@ def fit(
     n_folds = int(config.walk_forward_folds)
     if n_folds > 1 and (pre_split or effective_split_mode != 'chronological'):
         raise ValueError("walk_forward_folds > 1 requires split_mode='chronological' without pre_split")
+    if config.symbol_vocab is None:
+        config = dataclasses.replace(config, symbol_vocab=training_symbol_vocab(
+            paths, symbols, pre_split=pre_split, split_mode=effective_split_mode))
     seeds = run_seeds(config)
     multi = n_folds * len(seeds) > 1
 
@@ -593,6 +699,7 @@ def fit(
         train_dl, valid_dl, test_dl = load_data(
             paths, config, split_mode=effective_split_mode, pre_split=pre_split,
             preprocessed_dir=preprocessed_dir, fold=fold if n_folds > 1 else None, n_folds=n_folds,
+            symbols=symbols,
         )
         preprocessor = get_preprocessor(train_dl)
         for seed in seeds:

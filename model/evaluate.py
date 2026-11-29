@@ -303,6 +303,17 @@ def extract_targets(dataloader: Iterable) -> np.ndarray:
     return np.concatenate(chunks, axis=0)
 
 
+def batch_model_kwargs(batch, device) -> dict:
+    """Optional model inputs carried by a batch dict: ``symbol`` (B,) and ``calendar`` (B, W, 3)."""
+    kwargs = {}
+    if isinstance(batch, dict):
+        if batch.get('symbol') is not None:
+            kwargs['symbol'] = batch['symbol'].to(device, non_blocking=True)
+        if batch.get('calendar') is not None:
+            kwargs['calendar'] = batch['calendar'].to(device, dtype=torch.float32, non_blocking=True)
+    return kwargs
+
+
 def collect_predictions(
     model: torch.nn.Module,
     dataloader: Iterable,
@@ -328,7 +339,8 @@ def collect_predictions(
             inputs = batch['input'].to(config.device, dtype=torch.float32)
             targets = batch['labels']['price'].to(config.device, dtype=torch.float32)
 
-            out_prices = model(inputs, freqs_cis=freqs_cis)
+            # last position only (causal model): the forecast from the window's last bar
+            out_prices = model(inputs, freqs_cis=freqs_cis, **batch_model_kwargs(batch, config.device))
 
             if out_prices.ndim == 3 and out_prices.shape[-1] == 1:
                 out_prices = out_prices.squeeze(-1)

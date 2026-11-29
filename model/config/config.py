@@ -29,6 +29,21 @@ class ModelConfig:
     num_layers: int = 2  # decoder blocks
     num_heads: int = 4  # attention heads (dim_model must be divisible by this; dim_head = 32)
     dropout: float = 0.2  # higher than before (0.15): small, noisy data
+    # Attention is always causal (position t attends to <= t) and the input embedding is causal too,
+    # so every position is a valid "last bar" and can be trained (dense loss below).
+    patch_len: int = 1  # 1 = one token per bar via causal Conv1d(k=3); >1 = non-overlapping patches of
+    #                     patch_len bars (Linear embedding), token j ends at bar (j+1)*patch_len-1;
+    #                     window_size must be divisible by patch_len
+    # --- symbol / calendar embeddings (added to the token embeddings) ---
+    use_symbol_embedding: bool = True  # learned per-symbol vector; index 0 = UNK (unknown symbol)
+    symbol_vocab: list | None = None  # training symbols (index i+1); None = filled by fit() from paths
+    symbol_dropout: float = 0.1  # train-time prob. of replacing the symbol with UNK (trains UNK row)
+    use_time_features: bool = True  # hour-of-day + day-of-week embeddings + log gap since prev bar
+    calendar_timezone: str = 'America/New_York'  # hour-of-day / day-of-week are taken in this tz
+    # --- dense (all-position) training loss ---
+    dense_loss: bool = True  # train heads on every position t (targets t->t+k), not only the last
+    min_context: int = 16  # positions with fewer than this many bars of context are left out of the loss
+    dense_weighting: str = 'uniform'  # 'uniform' or 'linear' (weight of position p grows as p+1)
     # --- training ---
     batch_size: int = 64
     epoch: int = 100  # max training epochs (early stopping usually ends earlier)
@@ -78,6 +93,19 @@ class ModelConfig:
         if int(self.num_seeds) < 1 or int(self.walk_forward_folds) < 1:
             raise ValueError("num_seeds and walk_forward_folds must be >= 1")
 
+        if int(self.patch_len) < 1 or int(self.window_size) % int(self.patch_len) != 0:
+            raise ValueError(f"patch_len ({self.patch_len}) must be >= 1 and divide window_size ({self.window_size})")
+        if self.dense_weighting not in ('uniform', 'linear'):
+            raise ValueError(f"Invalid dense_weighting={self.dense_weighting!r}; expected 'uniform' or 'linear'")
+        if int(self.min_context) < 1:
+            raise ValueError(f"min_context must be >= 1, got {self.min_context}")
+        if not 0.0 <= float(self.symbol_dropout) < 1.0:
+            raise ValueError(f"symbol_dropout must be in [0, 1), got {self.symbol_dropout}")
+        if self.symbol_vocab is not None:
+            self.symbol_vocab = [str(s) for s in self.symbol_vocab]
+            if len(set(self.symbol_vocab)) != len(self.symbol_vocab):
+                raise ValueError(f"Duplicate symbols in symbol_vocab {self.symbol_vocab}")
+
         validate_feature_cols(self.feature_cols)
         if list(self.target_cols) != ['close']:
             raise ValueError(f"Only target_cols=['close'] is supported (log-return target), got {self.target_cols!r}")
@@ -88,6 +116,7 @@ class ModelConfig:
 
         self.input_size = len(self.feature_cols)
         self.dim_head = self.dim_model // self.num_heads
+        self.num_tokens = int(self.window_size) // int(self.patch_len)  # sequence length seen by attention
 
 
 

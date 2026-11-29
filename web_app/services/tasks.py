@@ -113,7 +113,7 @@ def update_symbol_prediction(symbol: str, refresh_data: bool = True) -> dict:
     if history.empty:
         raise ValueError(f"No stored bars for {symbol}")
 
-    result = predict_prices(model, history, ckpt_config, preprocessor)
+    result = predict_prices(model, history, ckpt_config, preprocessor, symbol=symbol)
     predicted_df = build_prediction_frame(
         result['prices'], result['last_date'], result['last_close'], _model_version(model_file)
     )

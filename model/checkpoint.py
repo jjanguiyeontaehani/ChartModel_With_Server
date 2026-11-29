@@ -4,16 +4,24 @@ Format (``torch.save`` of a plain dict, loadable with ``weights_only=True``)::
 
     {
         'format': 'chartmodel-checkpoint',
-        'format_version': 2,
+        'format_version': 3,
         'state_dict': {...},
         'config': {...ModelConfig fields...},
         'feature_cols': [...],
         'preprocessor': {...FeaturePreprocessor.to_dict()...},
         'target': 'log_return',
+        'symbol_vocab': [...],          # training symbols; embedding index = position + 1, 0 = UNK
+        'architecture': {...},          # causal flags + embedding switches (see ARCH_KEYS)
     }
 
-Bare ``state_dict`` checkpoints (format v1, price-ratio target, raw-price features) are rejected:
-their inputs/outputs are incompatible with the current model and must be retrained.
+v3 = causal attention + causal input embedding (optional patching) + symbol / calendar embeddings.
+Older checkpoints are rejected with ``IncompatibleCheckpointError``:
+
+* bare ``state_dict`` (format v1, price-ratio target, raw-price features), and
+* v2 (bidirectional attention, symmetric Conv1d that saw the next bar, no symbol/calendar
+  embeddings). Their weights have the same tensor shapes for the shared layers, but loading them into
+  the causal model would silently change every output, so they are NOT loaded with the new
+  embeddings disabled; retrain instead.
 """
 
 from __future__ import annotations
@@ -32,8 +40,9 @@ from data.features import FeaturePreprocessor
 from model.config.config import ModelConfig
 
 CHECKPOINT_FORMAT = 'chartmodel-checkpoint'
-CHECKPOINT_VERSION = 2
+CHECKPOINT_VERSION = 3
 TARGET_KIND = 'log_return'
+ARCH_KEYS = ('patch_len', 'use_symbol_embedding', 'use_time_features', 'calendar_timezone')
 
 
 class IncompatibleCheckpointError(RuntimeError):
@@ -74,6 +83,8 @@ def save_checkpoint(path, model: torch.nn.Module, config: ModelConfig, preproces
         'feature_cols': list(config.feature_cols),
         'preprocessor': preprocessor.to_dict(),
         'target': TARGET_KIND,
+        'symbol_vocab': list(config.symbol_vocab or []),
+        'architecture': {'causal': True, **{k: getattr(config, k) for k in ARCH_KEYS}},
     }
     torch.save(payload, path)
 
@@ -89,16 +100,25 @@ def _read_payload(path) -> dict:
             f"features, price-ratio target).{legacy_hint} Retrain the model with the current code "
             f"to get a self-describing v{CHECKPOINT_VERSION} checkpoint."
         )
+    if payload.get('format_version') == 2:
+        raise IncompatibleCheckpointError(
+            f"Incompatible v2 checkpoint {path}: it was trained with bidirectional attention and a "
+            f"non-causal input Conv1d (no symbol/calendar embeddings). The v{CHECKPOINT_VERSION} model is "
+            f"causal, so these weights would give different outputs. Retrain the model."
+        )
     if payload.get('format_version') != CHECKPOINT_VERSION or payload.get('target') != TARGET_KIND:
         raise IncompatibleCheckpointError(
             f"Unsupported checkpoint {path}: format_version={payload.get('format_version')!r}, "
             f"target={payload.get('target')!r}; expected v{CHECKPOINT_VERSION} / {TARGET_KIND!r}. Retrain."
         )
+    if list(payload.get('symbol_vocab') or []) != list(payload['config'].get('symbol_vocab') or []):
+        raise IncompatibleCheckpointError(f"Checkpoint {path} symbol_vocab disagrees with its config")
     return payload
 
 
 def load_checkpoint(path, device: str | None = None):
-    """Load ``(model[eval], config, preprocessor)`` from a v2 checkpoint."""
+    """Load ``(model[eval], config, preprocessor)`` from a v3 checkpoint (``config.symbol_vocab``
+    holds the training symbols; map a symbol with ``data.features.symbol_index``)."""
     from model.transformer import TransformerModel
 
     payload = _read_payload(path)
@@ -116,7 +136,7 @@ def load_checkpoint(path, device: str | None = None):
 
 
 def load_weights_into(model: torch.nn.Module, path, config: ModelConfig | None = None) -> torch.nn.Module:
-    """Load v2 checkpoint weights into an existing model (optionally checking feature_cols)."""
+    """Load v3 checkpoint weights into an existing model (optionally checking feature_cols)."""
     payload = _read_payload(path)
     if config is not None and list(payload['feature_cols']) != list(config.feature_cols):
         raise IncompatibleCheckpointError(

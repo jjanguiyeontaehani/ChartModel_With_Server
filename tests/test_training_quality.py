@@ -150,8 +150,11 @@ def test_no_decay_param_groups():
 # ---------------------------------------------------------------------------
 
 def _manual_attention(mha, x, freqs_cis, mask=None):
-    """The pre-R3 implementation (matmul + masked_fill(-inf) + softmax), dropout off."""
+    """The pre-R3 implementation (matmul + masked_fill(-inf) + softmax), dropout off. Attention is
+    always causal now, so without an explicit mask the reference uses the causal mask."""
     B, T, _ = x.shape
+    if mask is None:
+        mask = torch.ones(T, T, dtype=torch.bool).triu(1)
     xq, xk, xv = (t.view(B, T, mha.num_heads, mha.dim_head).transpose(1, 2)
                   for t in mha.qkv_proj(x).chunk(3, dim=-1))
     q, k = apply_rotary_emb(xq, freqs_cis), apply_rotary_emb(xk, freqs_cis)

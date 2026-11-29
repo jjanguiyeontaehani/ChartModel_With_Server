@@ -14,6 +14,7 @@ from torch.utils.data import RandomSampler, SequentialSampler
 from conftest import ROOT, make_ohlcv_df
 from data.features import (
     FeaturePreprocessor,
+    calendar_features,
     build_feature_frame,
     frame_to_numpy,
     log_return_targets,
@@ -193,7 +194,7 @@ class _ZeroModel(torch.nn.Module):
         self.horizon = horizon
         self.dummy = torch.nn.Parameter(torch.zeros(1))
 
-    def forward(self, x, freqs_cis=None):
+    def forward(self, x, freqs_cis=None, **kwargs):
         return torch.zeros(x.shape[0], self.horizon) + 0 * self.dummy
 
 
@@ -222,7 +223,7 @@ def test_persistence_baseline_skill_zero_under_log_return_target(tmp_path):
             super().__init__()
             self.batches = iter(list(te))
 
-        def forward(self, x, freqs_cis=None):
+        def forward(self, x, freqs_cis=None, **kwargs):
             return next(self.batches)['labels']['target']
 
     preds_o, targets_o = collect_predictions(_Oracle(), te, cfg)
@@ -348,8 +349,11 @@ def test_web_predict_price_returns_prices_from_log_returns(tmp_path):
     # equals last close * exp(denormalized model output) on the LATEST window
     frame = build_feature_frame(raw, cfg)
     x = prep.transform_features(frame[cfg.feature_cols].to_numpy()[-cfg.window_size:])[None]
+    cal = calendar_features(frame['Date'].to_numpy(), cfg.calendar_timezone)[-cfg.window_size:][None]
     model.eval()
     with torch.no_grad():
-        out = model(torch.from_numpy(x), freqs_cis=precompute_freqs_cis(cfg.window_size, cfg.dim_head))[0].numpy()
+        # no symbol passed to predict_price -> UNK (index 0); calendar from the bar dates
+        out = model(torch.from_numpy(x), freqs_cis=precompute_freqs_cis(cfg.window_size, cfg.dim_head),
+                    symbol=torch.zeros(1, dtype=torch.long), calendar=torch.from_numpy(cal))[0].numpy()
     expected = frame['close'].iloc[-1] * np.exp(out * prep.target_std)
     np.testing.assert_allclose(prices, expected, rtol=1e-5)

@@ -132,15 +132,16 @@ def convert_data_to_dataframe(data, from_date, to_date, resolution):
     return df
 
 
-def predict_price(model_path, dataframe, config: ModelConfig | None = None):
+def predict_price(model_path, dataframe, config: ModelConfig | None = None, symbol: str | None = None):
     """Predict future close PRICES for horizons 1..max(future_offset) from a DB/yfinance DataFrame.
 
     Uses the checkpoint's own config, feature list and train-fitted scaler (``config`` argument is
     ignored except for ``device``), runs the shared preprocessing (``build_feature_frame``) so the
     column count/order matches training regardless of the DataFrame's shape (high/low, indicator
     columns, column order), and converts predicted log returns back to prices from the last close.
+    ``symbol`` selects the symbol embedding (unknown -> UNK); calendar features come from the bar dates.
     """
     device = getattr(config, 'device', None)
     model, ckpt_config, preprocessor = load_checkpoint(model_path, device=device)
-    result = predict_prices(model, dataframe, ckpt_config, preprocessor)
+    result = predict_prices(model, dataframe, ckpt_config, preprocessor, symbol=symbol)
     return result['prices']
