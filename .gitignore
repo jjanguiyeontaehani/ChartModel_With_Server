@@ -20,3 +20,11 @@ logs/
 runs/
 web_app/data/
 performance.txt
+# Django local database (per-developer state; never commit).
+web_app/db.sqlite3
+*.sqlite3-journal
+
+# Web-app checkpoints (the root-anchored model/trained/ pattern above does not cover web_app/).
+# The two legacy v1 files AAPL_model.pth / GOOGL_model.pth stay tracked for now (incompatible with
+# the v2 checkpoint loader; retrain to replace) - ignore rules do not affect already-tracked files.
+web_app/model/trained/*.pth

@@ -149,6 +149,23 @@ def warmup_bars(feature_cols: Sequence[str]) -> int:
     return max(FEATURE_SPECS[c].lookback for c in feature_cols)
 
 
+# Extra bars fetched on top of warm-up + window so a few missing/irregular rows still leave a full
+# window (e.g. a bar dropped by a data-provider hiccup). Small on purpose: the DB keeps ~300 bars.
+HISTORY_MARGIN_BARS = 50
+
+
+def required_history_bars(config, margin: int = HISTORY_MARGIN_BARS) -> int:
+    """Raw bars needed for one inference window: warm-up drop + ``window_size`` + ``margin``.
+
+    The serving path (DB fetch for prediction, DB pruning) derives its limits from this instead of a
+    hard-coded row count, so a checkpoint with a larger window or longer-lookback features still gets
+    enough history.
+    """
+    if margin < 0:
+        raise ValueError(f"margin must be >= 0, got {margin}")
+    return warmup_bars(config.feature_cols) + int(config.window_size) + int(margin)
+
+
 # ---------------------------------------------------------------------------
 # Shared frame builder
 # ---------------------------------------------------------------------------

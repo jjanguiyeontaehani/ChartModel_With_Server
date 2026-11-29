@@ -1,3 +1,4 @@
+import logging
 import time
 import torch
 import numpy as np
@@ -8,6 +9,9 @@ import random
 import os
 import sys
 
+from django.db import transaction
+from django.utils import timezone
+
 from domain.services import add_technical_indicators, set_data_index_and_format, convert_data_to_dataframe
 from repositories.models import Stock, StockData, ModelStatus
 
@@ -15,6 +19,12 @@ sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
 from model.config.config import ModelConfig
 from model.checkpoint import save_checkpoint
+from data.features import required_history_bars
+
+logger = logging.getLogger(__name__)
+
+# Bars the chart shows by default; the DB keeps max(this, required_history_bars(config)) actual bars.
+DEFAULT_VISIBLE_BARS = 300
 
 
 def fetch_stock_data(symbol, resolution, from_date, to_date):
@@ -35,33 +45,128 @@ def fetch_stock_data(symbol, resolution, from_date, to_date):
     return df
 
 
-def save_stock_data_to_db(symbol, df, visible_amount=300):
-    stock, created = Stock.objects.get_or_create(symbol=symbol)
-    for index, row in df.iterrows():
-        stock_data, created = StockData.objects.get_or_create(
-            stock=stock,
-            time=row['Date'],
-            defaults={
-                'open': row['open'],
-                'high': row['high'],
-                'low': row['low'],
-                'close': row['close'],
-                'volume': row['volume'],
-                'is_predicted': False
-            }
-        )
-        if not created:
-            stock_data.open = row['open']
-            stock_data.high = row['high']
-            stock_data.low = row['low']
-            stock_data.close = row['close']
-            stock_data.volume = row['volume']
-            stock_data.save()
+def _as_utc_datetime(value):
+    """DB/yfinance/forecast timestamps -> tz-aware UTC ``datetime`` (naive values are UTC)."""
+    ts = pd.Timestamp(value)
+    ts = ts.tz_localize('UTC') if ts.tzinfo is None else ts.tz_convert('UTC')
+    return ts.to_pydatetime()
 
-    stock_data_qs = StockData.objects.filter(stock=stock).order_by('-time')
-    if stock_data_qs.count() > visible_amount:
-        for stock_data in stock_data_qs[visible_amount:]:
-            stock_data.delete()
+
+def _optional_float(value):
+    return None if value is None or pd.isna(value) else float(value)
+
+
+def _optional_int(value):
+    return None if value is None or pd.isna(value) else int(value)
+
+
+def _optional_str(value):
+    return None if value is None or (not isinstance(value, str) and pd.isna(value)) else str(value)
+
+
+def retained_actual_bars(config: ModelConfig | None = None, visible_amount: int | None = None) -> int:
+    """How many newest ACTUAL bars the DB keeps per stock.
+
+    At least ``required_history_bars(config)`` (warm-up + window + margin, derived from the model
+    config) so the next prediction always has a full window, and at least ``visible_amount`` (chart).
+    """
+    config = config or ModelConfig()
+    return max(int(visible_amount or 0), required_history_bars(config))
+
+
+def save_stock_data_to_db(symbol, df, visible_amount=DEFAULT_VISIBLE_BARS, config: ModelConfig | None = None):
+    """Upsert actual and/or predicted bars of ``symbol``.
+
+    Schema (see ``repositories.models.StockData``):
+
+    * actual rows (``is_predicted`` missing/False): need ``Date, open, high, low, close, volume``;
+      upserted by (stock, time) and always win over a forecast at the same time.
+    * predicted rows (``is_predicted=True``): need ``Date, close``; optional ``open``, ``horizon``,
+      ``model_version``. ``high/low/volume`` are stored as NULL. When a frame contains predicted rows,
+      the stock's previous forecast rows are deleted first (a new forecast replaces the old one, no
+      duplicates); a forecast at a time that already has an actual bar is skipped.
+
+    Afterwards only the newest ``retained_actual_bars(config, visible_amount)`` actual rows are kept
+    (forecast rows are not counted against that limit).
+    """
+    stock, _ = Stock.objects.get_or_create(symbol=symbol)
+    if 'is_predicted' in df.columns:
+        pred_mask = df['is_predicted'].fillna(False).astype(bool)
+    else:
+        pred_mask = pd.Series(False, index=df.index)
+    actual_df = df[~pred_mask]
+    predicted_df = df[pred_mask]
+    now = timezone.now()
+
+    with transaction.atomic():
+        for _, row in actual_df.iterrows():
+            StockData.objects.update_or_create(
+                stock=stock,
+                time=_as_utc_datetime(row['Date']),
+                defaults={
+                    'open': float(row['open']),
+                    'high': float(row['high']),
+                    'low': float(row['low']),
+                    'close': float(row['close']),
+                    'volume': int(row['volume']),
+                    'is_predicted': False,
+                    'horizon': None,
+                    'model_version': None,
+                    'created_at': now,
+                },
+            )
+
+        if len(predicted_df):
+            StockData.objects.filter(stock=stock, is_predicted=True).delete()
+            actual_times = set(
+                StockData.objects.filter(stock=stock, is_predicted=False).values_list('time', flat=True)
+            )
+            rows = []
+            for _, row in predicted_df.iterrows():
+                when = _as_utc_datetime(row['Date'])
+                if when in actual_times:
+                    logger.warning("Skipping forecast for %s at %s: an actual bar already exists", symbol, when)
+                    continue
+                rows.append(StockData(
+                    stock=stock,
+                    time=when,
+                    open=_optional_float(row.get('open')),
+                    high=None,
+                    low=None,
+                    close=float(row['close']),
+                    volume=None,
+                    is_predicted=True,
+                    horizon=_optional_int(row.get('horizon')),
+                    model_version=_optional_str(row.get('model_version')),
+                    created_at=now,
+                ))
+            StockData.objects.bulk_create(rows)
+
+        keep = retained_actual_bars(config, visible_amount)
+        stale_ids = list(
+            StockData.objects.filter(stock=stock, is_predicted=False)
+            .order_by('-time').values_list('id', flat=True)[keep:]
+        )
+        if stale_ids:
+            StockData.objects.filter(id__in=stale_ids).delete()
+
+
+def retrieve_recent_actual_bars(symbol, n_bars: int) -> pd.DataFrame:
+    """Newest ``n_bars`` ACTUAL bars of ``symbol`` (oldest first): ``Date, open, high, low, close, volume``.
+
+    Forecast rows are excluded so a prediction is never fed its own previous output. ``Date`` is
+    tz-aware UTC.
+    """
+    columns = ['Date', 'open', 'high', 'low', 'close', 'volume']
+    rows = list(
+        StockData.objects.filter(stock__symbol=symbol, is_predicted=False)
+        .order_by('-time')
+        .values_list('time', 'open', 'high', 'low', 'close', 'volume')[:n_bars]
+    )
+    df = pd.DataFrame(rows[::-1], columns=columns)
+    if not df.empty:
+        df['Date'] = pd.to_datetime(df['Date'], utc=True)
+    return df
 
 
 def update_stock_datas(symbol, resolution='1h'):
@@ -92,7 +197,7 @@ def save_stock_data_to_csv(df, symbol, resolution, from_date, to_date, directory
 
     if not os.path.exists(save_dir):
         raise FileNotFoundError("[ERROR] Failed to save data to CSV.")
-    
+
     return save_dir
 
 
@@ -106,6 +211,11 @@ def retrieve_stock_data_from_yfinance(symbol, resolution, from_date, to_date):
 
 
 def retrieve_stock_data_from_db(symbol, from_date, to_date, resolution='1h'):
+    """Chart data: actual bars with display indicators, plus forecast rows flagged ``is_predicted``.
+
+    Indicators are computed on actual bars only; forecast rows (close only; NULL high/low/volume) are
+    appended afterwards, sorted by ``Date``.
+    """
     try:
         stock = Stock.objects.get(symbol=symbol)
     except Stock.DoesNotExist:
@@ -116,31 +226,39 @@ def retrieve_stock_data_from_db(symbol, from_date, to_date, resolution='1h'):
         time__range=(from_date, to_date)
     ).order_by('time')
 
-    values_list = stock_data_qs.values(
-        'time', 
-        'open', 
-        'high', 
-        'low', 
-        'close', 
-        'volume', 
-        'is_predicted'
-    )
-    
-    df = pd.DataFrame(list(values_list))
-    
-    df.columns = [
-        'Datetime', 'Open', 'High', 'Low', 'Close', 'Volume', 'Is_Predicted'
-    ]
-    df["Date"] = pd.to_datetime(df['Datetime'])
-    
-    if not df.empty:
-        df.set_index('Datetime', inplace=True)
-    df = add_technical_indicators(df)
-    # No bfill (lookahead); see fetch_stock_data.
+    columns = ['time', 'open', 'high', 'low', 'close', 'volume', 'is_predicted']
+    raw = pd.DataFrame(list(stock_data_qs.values(*columns)), columns=columns)
+    if raw.empty:
+        return pd.DataFrame()
 
-    df = set_data_index_and_format(df, resolution)
-    
-    df = convert_data_to_dataframe(df, from_date, to_date, resolution)
+    actual = raw[~raw['is_predicted'].astype(bool)].drop(columns='is_predicted')
+    predicted = raw[raw['is_predicted'].astype(bool)]
+
+    if not actual.empty:
+        df = actual.rename(columns={
+            'time': 'Datetime', 'open': 'Open', 'high': 'High', 'low': 'Low',
+            'close': 'Close', 'volume': 'Volume',
+        })
+        df["Date"] = pd.to_datetime(df['Datetime'])
+        df.set_index('Datetime', inplace=True)
+        df = add_technical_indicators(df)
+        # No bfill (lookahead); see fetch_stock_data.
+        df = set_data_index_and_format(df, resolution)
+        df = convert_data_to_dataframe(df, from_date, to_date, resolution)
+    else:
+        df = pd.DataFrame(columns=['Date', 'open', 'high', 'low', 'close', 'volume'])
+    df['is_predicted'] = False
+
+    if not predicted.empty:
+        fmt = '%Y-%m-%d %H:%M:%S' if resolution == '1h' else '%Y-%m-%d'
+        pred = pd.DataFrame({
+            'Date': pd.to_datetime(predicted['time'], utc=True).dt.tz_localize(None).dt.strftime(fmt),
+            'open': predicted['open'].astype('float64'),
+            'close': predicted['close'].astype('float64'),
+            'is_predicted': True,
+        })
+        df = pd.concat([df, pred], ignore_index=True, sort=False)
+        df = df.sort_values(by='Date', kind='mergesort').reset_index(drop=True)
 
     return df
 
@@ -162,7 +280,7 @@ def retrieve_model_status_from_db(symbol):
             'last_trained': None,
             'model_path': None
         }
-    
+
 
 def retrieve_stock_list_from_db():
     stocks = Stock.objects.all()
@@ -178,8 +296,8 @@ def train_model(train_file_paths, model_save_path, config: ModelConfig, pre_spli
     symbol = train_file_paths[0].split('/')[-1].split('_')[0]
 
     writer = SummaryWriter(
-        log_dir="logs/seed_" + 
-        str(config.seed) + 
+        log_dir="logs/seed_" +
+        str(config.seed) +
         "/symbol_" + symbol
     )
 
@@ -220,7 +338,7 @@ def train_model(train_file_paths, model_save_path, config: ModelConfig, pre_spli
     )
     model_status.save()
 
-    
+
 
 def setSeed(seed):
     random.seed(seed)
