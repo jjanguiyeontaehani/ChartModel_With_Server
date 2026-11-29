@@ -8,6 +8,7 @@ wheels/
 
 # Virtual environments
 .venv
+.venv-gpu
 
 # VS Code settings
 .vscode/
@@ -36,3 +37,7 @@ web_app/model/trained/*.pth
 
 # Alpaca long-history downloads (data/fetch_alpaca.py --out data/alpaca); never commit data
 data/alpaca/
+
+# exogenous / checkpoint outputs
+data/exog/
+checkpoints/
