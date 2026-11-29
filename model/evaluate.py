@@ -81,10 +81,11 @@ def _to_utc_nanoseconds(values) -> np.ndarray:
     if isinstance(ts, pd.Series):
         if ts.dt.tz is not None:
             ts = ts.dt.tz_convert('UTC').dt.tz_localize(None)
-        return ts.astype('int64').to_numpy()
+        # pandas >= 3 infers 'us'/'s' units; force ns so values compare with Timestamp.value
+        return ts.dt.as_unit('ns').astype('int64').to_numpy()
     if getattr(ts, 'tz', None) is not None:
         ts = ts.tz_convert('UTC').tz_localize(None)
-    return ts.astype('int64').to_numpy()
+    return ts.as_unit('ns').astype('int64').to_numpy()
 
 
 def _parse_cutoff_ns(cutoff, tz_aware: bool) -> int:

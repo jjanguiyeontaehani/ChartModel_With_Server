@@ -255,7 +255,7 @@ def frame_to_numpy(frame: pd.DataFrame, config) -> np.ndarray:
     cols = list(config.feature_cols) + ['close']
     if frame.empty:
         return np.empty((0, 1 + len(cols)), dtype=np.float64)
-    ts = pd.to_datetime(frame['Date']).astype('int64').to_numpy() / 1e9
+    ts = pd.to_datetime(frame['Date']).dt.as_unit('ns').astype('int64').to_numpy() / 1e9
     return np.column_stack([ts, frame[cols].to_numpy(dtype=np.float64)])
 
 
@@ -328,7 +328,7 @@ def calendar_features(dates, timezone: str = 'America/New_York') -> np.ndarray:
         ts = pd.to_datetime(pd.Series(values), utc=True)
     ts = pd.DatetimeIndex(ts)
     local = ts.tz_convert(timezone)
-    ns = ts.asi8.astype(np.float64)
+    ns = ts.as_unit('ns').asi8.astype(np.float64)
     gap_h = np.empty(len(ns))
     gap_h[1:] = np.diff(ns) / 3.6e12
     gap_h[0] = np.median(gap_h[1:]) if len(ns) > 1 else 1.0
