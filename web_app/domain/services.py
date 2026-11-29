@@ -8,9 +8,9 @@ import sys
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..')))
 
 from model.config.config import ModelConfig
-from model.transformer import TransformerModel
-from data.fetch_data import fetch_data
-from model.predict import load_model, dataloader_for_prediction, predict
+from data import features as shared_features
+from model.checkpoint import load_checkpoint
+from model.predict import predict_prices
 
 def add_technical_indicators(data):
     # data['Volume'] = z_score_normalization(data['Volume'])
@@ -30,32 +30,23 @@ def add_technical_indicators(data):
     return data
 
 
+# Display indicators (chart DataFrame) delegate to the shared definitions in data/features.py so the
+# web app and the model use one indicator implementation. The MODEL input is not built from these
+# columns: predict_price recomputes stationary features via data.features.build_feature_frame.
 def calculate_macd(data, short_window=12, long_window=26, signal_window=9):
-    short_ema = data['Close'].ewm(span=short_window, adjust=False).mean()
-    long_ema = data['Close'].ewm(span=long_window, adjust=False).mean()
-    macd = short_ema - long_ema
-    signal_line = macd.ewm(span=signal_window, adjust=False).mean()
-    return macd, signal_line
+    return shared_features.calculate_macd(data['Close'], short_window, long_window, signal_window)
 
 
 def calculate_sma(data, window=20):
-    return data['Close'].rolling(window=window).mean()
+    return shared_features.calculate_sma(data['Close'], window)
 
 
 def calculate_bollinger_bands(data, window=20, num_std_dev=2):
-    sma = calculate_sma(data, window)
-    rolling_std = data['Close'].rolling(window=window).std()
-    upper_band = sma + (rolling_std * num_std_dev)
-    lower_band = sma - (rolling_std * num_std_dev)
-    return upper_band, lower_band
+    return shared_features.calculate_bollinger_bands(data['Close'], window, num_std_dev)
 
 
 def calculate_rsi(data, window=14):
-    delta = data['Close'].diff()
-    gain = (delta.where(delta > 0, 0)).rolling(window=window).mean()
-    loss = (-delta.where(delta < 0, 0)).rolling(window=window).mean()
-    rs = gain / loss
-    return 100 - (100 / (1 + rs))
+    return shared_features.calculate_rsi(data['Close'], window)
 
 
 def z_score_normalization(series):
@@ -125,15 +116,15 @@ def convert_data_to_dataframe(data, from_date, to_date, resolution):
     return df
 
 
-def predict_price(model_path, dataframe, config: ModelConfig):
-    config.batch_size = 1
+def predict_price(model_path, dataframe, config: ModelConfig | None = None):
+    """Predict future close PRICES for horizons 1..max(future_offset) from a DB/yfinance DataFrame.
 
-    model = TransformerModel(config).to(config.device)
-    model = load_model(model, model_path)
-
-    dataloader = dataloader_for_prediction(dataframe, config)
-
-    freqs_cis = None
-    predictions = predict(model, dataloader, freqs_cis)
-
-    return predictions
+    Uses the checkpoint's own config, feature list and train-fitted scaler (``config`` argument is
+    ignored except for ``device``), runs the shared preprocessing (``build_feature_frame``) so the
+    column count/order matches training regardless of the DataFrame's shape (high/low, indicator
+    columns, column order), and converts predicted log returns back to prices from the last close.
+    """
+    device = getattr(config, 'device', None)
+    model, ckpt_config, preprocessor = load_checkpoint(model_path, device=device)
+    result = predict_prices(model, dataframe, ckpt_config, preprocessor)
+    return result['prices']

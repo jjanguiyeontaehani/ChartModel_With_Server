@@ -24,10 +24,13 @@
     - [X] pretrained: 사전 학습된 모델 가중치
     - [X] transformer.py: Transformer 모델 구현
     - [X] train.py: 모델 학습 스크립트
-    - [X] predict.py: 모델 예측 스크립트
+    - [X] predict.py: 모델 예측 스크립트 (최신 window로 미래 종가 예측)
+    - [X] evaluate.py: 시간순 분할, 기준선(persistence/drift), offset별 지표, JSONL 로그
+    - [X] checkpoint.py: 가중치 + config + 피처 목록 + 스케일러를 함께 저장/로드
 - [X] data: 주가 데이터셋 및 전처리 스크립트
     - [X] raw: 원본 주가 데이터
     - [X] processed: 전처리된 주가 데이터
+    - [X] features.py: 학습/평가/예측/웹앱 공용 전처리 (지표, 피처, 타깃, 스케일러)
     - [X] preprocess.py: 데이터 전처리 스크립트
     - [X] fetch_data.py: 주가 데이터 수집 스크립트
 - [ ] web_app: Django 웹 애플리케이션
@@ -59,6 +62,15 @@
 - [ ] README.md: 프로젝트 설명 문서
 - main.py: 프로젝트 진입점
 
+
+# 데이터 파이프라인 (입력 / 타깃)
+- **공용 전처리**: 학습, 평가, 예측, 웹앱 모두 `data/features.py`의 `build_feature_frame()`을 거칩니다. 입력 DataFrame의 열 이름(대소문자)이나 순서, high/low·지표 열 포함 여부와 무관하게 출력 열 순서는 항상 `ModelConfig.feature_cols`입니다.
+- **정상(stationary) 입력**: 원 가격 대신 로그 수익률과 비율 피처를 씁니다. 예: `log(close/prev_close)`, `open/close-1`, `sma_k/close-1`, `band/close-1`, `bollinger_width/close`, `rsi/100-0.5`, `macd/close`, 로그 거래량 rolling z-score. 피처 목록은 `ModelConfig.feature_cols`에서 바꿀 수 있습니다.
+- **warm-up 처리**: 지표는 OHLCV에서 다시 계산하고, 앞쪽 warm-up 행(기본 49개, `sma_50` 기준)은 bfill하지 않고 버립니다. 버린 뒤에 train/val/test를 시간순으로 나눕니다.
+- **스케일러**: 피처별 z-score를 train 구간 행에만 맞춥니다(모든 학습 종목을 합친 전역 스케일러). val/test 통계는 쓰지 않습니다.
+- **타깃**: offset k(1..max(future_offset))마다 `log(close_{t+k}/close_t)`를 train 구간의 horizon별 표준편차로 나눈 값입니다. 평균은 빼지 않으므로 0이 곧 "변화 없음(persistence)"입니다. 출력층은 exp/clamp 없는 선형층이고, 평가 지표는 가격 비율 `exp(out*std)`로 되돌려 계산합니다.
+- **체크포인트**: `model/checkpoint.py`가 가중치, config, 피처 목록, 스케일러를 한 파일에 저장합니다. 이전 형식(state_dict만 있는 `.pth`)은 명확한 오류와 함께 거부되므로 다시 학습해야 합니다.
+- **테스트**: `tests/`는 합성 데이터와 CPU만 씁니다(실데이터 학습 없음).
 
 # 기본 서비스
 1. 사용자가 요청한 주식 종목에 대해 모델 학습 후 UI에 실시간 예측 결과 제공

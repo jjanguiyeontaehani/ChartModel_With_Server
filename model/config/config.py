@@ -1,9 +1,18 @@
 from dataclasses import dataclass, field
+import os
+import sys
+
 import torch
+
+_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
+
+from data.features import DEFAULT_FEATURE_COLS, required_raw_columns, validate_feature_cols
 
 @dataclass
 class ModelConfig:
-    input_size: int = 14
+    input_size: int = 0  # derived: len(feature_cols) (set in __post_init__)
     input_feature_variants: int = 1
     window_size: int = 100
     dim_model: int = 512
@@ -14,14 +23,9 @@ class ModelConfig:
     batch_size: int = 64
     epoch: int = 10
     future_offset: list = field(default_factory=lambda: [1, 3, 7, 14, 30])
-    feature_cols: list = field(default_factory=lambda: [
-        'open', 'close',
-        'volume',
-        'macd', 'signal_line', 'macd_hist',
-        'sma_10', 'sma_20', 'sma_50',
-        'upper_band', 'lower_band', 'bollinger_width',
-        'rsi'
-        ])
+    # Stationary model inputs (see data/features.py FEATURE_SPECS for the catalog). The order here is
+    # the single source of column order for train / evaluate / predict / web app.
+    feature_cols: list = field(default_factory=lambda: list(DEFAULT_FEATURE_COLS))
     target_cols: list = field(default_factory=lambda: [
         'close'
     ])
@@ -45,10 +49,13 @@ class ModelConfig:
         if self.embargo_bars < 0:
             raise ValueError(f"embargo_bars must be >= 0, got {self.embargo_bars}")
 
-        self.all_cols = self.feature_cols.copy()
-        for col in self.target_cols:
-            if col not in self.all_cols:
-                self.all_cols.append(col)
+        validate_feature_cols(self.feature_cols)
+        if list(self.target_cols) != ['close']:
+            raise ValueError(f"Only target_cols=['close'] is supported (log-return target), got {self.target_cols!r}")
 
-        self.input_size = len(self.feature_cols) + 1
+        # Raw OHLCV columns read from CSV / DB; features are derived from these.
+        self.raw_cols = required_raw_columns(self.feature_cols)
+        self.all_cols = list(self.raw_cols)  # backward-compatible alias
+
+        self.input_size = len(self.feature_cols)
         self.dim_head = self.dim_model // self.num_heads

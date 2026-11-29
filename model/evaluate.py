@@ -289,7 +289,13 @@ def collect_predictions(
     config: ModelConfig,
     freqs_cis: torch.Tensor | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Run model in eval mode over dataloader and return (preds, targets) as float64 (N, H)."""
+    """Run model in eval mode over dataloader and return (preds, targets) as float64 (N, H).
+
+    Both are future price RATIOS ``close_{t+k} / close_t`` so the persistence baseline (ratio 1 ==
+    log return 0), skill scores and directional accuracy keep their meaning. The model outputs
+    std-normalized log returns; they are converted with ``exp(out * batch['target_scale'])``
+    (``target_scale`` = per-horizon train std; 1.0 if the batch does not carry one).
+    """
     model.eval()
     if freqs_cis is None:
         freqs_cis = precompute_freqs_cis(config.window_size, config.dim_head, device=config.device)
@@ -308,6 +314,11 @@ def collect_predictions(
                 out_prices = out_prices.squeeze(-1)
             elif out_prices.ndim == 1:
                 out_prices = out_prices.unsqueeze(-1)
+
+            scale = batch.get('target_scale') if isinstance(batch, dict) else None
+            if scale is not None:
+                out_prices = out_prices * scale.to(out_prices.device, dtype=out_prices.dtype)
+            out_prices = torch.exp(out_prices)  # log return -> price ratio
 
             if targets.ndim == 3 and targets.shape[-1] == 1:
                 targets = targets.squeeze(-1)
@@ -546,10 +557,10 @@ def evaluate_checkpoint(
     extra: dict | None = None,
 ) -> dict:
     """Load a saved checkpoint and evaluate it on dataloader, optionally appending to JSONL log."""
-    from model.predict import load_model
+    from model.checkpoint import load_weights_into
 
     model = TransformerModel(config).to(config.device)
-    model = load_model(model, checkpoint_path)
+    model = load_weights_into(model, checkpoint_path, config)
     metrics = evaluate_model(model, dataloader, config, train_targets=train_targets)
 
     if log_path:
@@ -598,6 +609,7 @@ def serialize_config(config: ModelConfig) -> dict:
     """Serialize all ModelConfig fields (including derived fields) to a JSON-safe dict."""
     data = dataclasses.asdict(config)
     data['all_cols'] = list(config.all_cols)
+    data['raw_cols'] = list(config.raw_cols)
     data['dim_head'] = int(config.dim_head)
     return _json_safe(data)
 
@@ -720,10 +732,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
+    from model.checkpoint import load_checkpoint
     from model.train import load_data
 
-    config = ModelConfig(split_mode=args.split_mode)
-    train_dl, val_dl, test_dl = load_data(args.data, config, split_mode=args.split_mode)
+    # Config (feature list, window, offsets) and the train-fitted scaler come from the checkpoint;
+    # the scaler is reused as-is (never refitted on the evaluation data).
+    _, config, preprocessor = load_checkpoint(args.checkpoint)
+    config.split_mode = args.split_mode
+    train_dl, val_dl, test_dl = load_data(
+        args.data, config, split_mode=args.split_mode, preprocessor=preprocessor
+    )
     eval_dl = val_dl if args.split == 'val' else test_dl
     train_targets = extract_targets(train_dl)
 

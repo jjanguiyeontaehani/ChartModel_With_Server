@@ -8,6 +8,8 @@ import pandas as pd
 import pytest
 import torch
 
+from conftest import make_ohlcv_df
+from data.features import warmup_bars
 from model.config.config import ModelConfig
 from model.evaluate import (
     append_run_log,
@@ -20,25 +22,13 @@ from model.evaluate import (
     format_eval_summary,
     split_dataframe_chronological,
 )
-from model.train import load_data, train_model
+from model.checkpoint import save_checkpoint
+from model.train import get_preprocessor, load_data, train_model
 from model.transformer import TransformerModel
 
 
 def _make_synthetic_df(config: ModelConfig, n_bars: int = 240, start: str = '2024-01-01', seed: int = 0) -> pd.DataFrame:
-    rng = np.random.default_rng(seed)
-    dates = pd.date_range(start=start, periods=n_bars, freq='h')
-    close = 100.0 * np.exp(np.cumsum(rng.normal(0.0005, 0.01, size=n_bars)))
-    data = {'Date': dates.strftime('%Y-%m-%d %H:%M:%S')}
-    for col in config.all_cols:
-        if col == 'close':
-            data[col] = close.astype(np.float32)
-        elif col == 'open':
-            data[col] = (close * (1.0 + rng.normal(0.0, 0.002, size=n_bars))).astype(np.float32)
-        elif col == 'volume':
-            data[col] = rng.integers(1000, 10000, size=n_bars)
-        else:
-            data[col] = rng.normal(0.0, 1.0, size=n_bars).astype(np.float32)
-    return pd.DataFrame(data)
+    return make_ohlcv_df(n_bars=n_bars, start=start, seed=seed)
 
 
 def _eval_config(**overrides) -> ModelConfig:
@@ -168,7 +158,7 @@ def test_load_data_chronological_and_cross_symbol_modes(tmp_path):
     cfg = _eval_config(window_size=6, future_offset=[1, 3, 5])
     csv_paths = []
     for i, sym in enumerate(('SYM_A', 'SYM_B', 'SYM_C')):
-        df = _make_synthetic_df(cfg, n_bars=120, seed=i + 1)
+        df = _make_synthetic_df(cfg, n_bars=200, seed=i + 1)
         p = tmp_path / f'{sym}.csv'
         df.to_csv(p, index=False)
         csv_paths.append(str(p))
@@ -186,22 +176,25 @@ def test_load_data_chronological_and_cross_symbol_modes(tmp_path):
     tr_c, va_c, te_c = load_data(
         csv_paths, cfg_cross, preprocessed_dir=str(tmp_path / 'prep_cross')
     )
-    expected_samples = 120 - cfg_cross.window_size - max(cfg_cross.future_offset)
+    # each file loses its own indicator warm-up rows (no back-fill)
+    warm = warmup_bars(cfg_cross.feature_cols)
+    expected_samples = 200 - warm - cfg_cross.window_size - max(cfg_cross.future_offset)
     assert len(tr_c.dataset) == expected_samples
     assert len(va_c.dataset) == expected_samples
     assert len(te_c.dataset) == expected_samples
 
     # pre_split=True (web_app train_on_request path): loads 3 pre-split CSVs without re-splitting
-    tr_df, va_df, te_df = split_dataframe_chronological(_make_synthetic_df(cfg, n_bars=120, seed=9), cfg)
+    tr_df, va_df, te_df = split_dataframe_chronological(_make_synthetic_df(cfg, n_bars=500, seed=9), cfg)
     pre_paths = []
     for name, part in (('train', tr_df), ('valid', va_df), ('test', te_df)):
         p = tmp_path / f'SYM_A_{name}.csv'
         part.to_csv(p, index=False)
         pre_paths.append(str(p))
     tr_p, va_p, te_p = load_data(pre_paths, cfg, pre_split=True, preprocessed_dir=str(tmp_path / 'prep_presplit'))
-    assert len(tr_p.dataset) == len(tr_df) - cfg.window_size - max(cfg.future_offset)
-    assert len(va_p.dataset) == len(va_df) - cfg.window_size - max(cfg.future_offset)
-    assert len(te_p.dataset) == len(te_df) - cfg.window_size - max(cfg.future_offset)
+    warm = warmup_bars(cfg.feature_cols)
+    assert len(tr_p.dataset) == len(tr_df) - warm - cfg.window_size - max(cfg.future_offset)
+    assert len(va_p.dataset) == len(va_df) - warm - cfg.window_size - max(cfg.future_offset)
+    assert len(te_p.dataset) == len(te_df) - warm - cfg.window_size - max(cfg.future_offset)
 
 
 # ---------------------------------------------------------------------------
@@ -337,7 +330,7 @@ def test_jsonl_writer_produces_valid_json_with_expected_keys(tmp_path):
 def test_train_model_and_standalone_checkpoint_evaluation_match(tmp_path):
     cfg = _eval_config(window_size=6, future_offset=[1, 3, 5], epoch=1, batch_size=8)
     csv_path = tmp_path / 'SYNTH.csv'
-    _make_synthetic_df(cfg, n_bars=120, seed=11).to_csv(csv_path, index=False)
+    _make_synthetic_df(cfg, n_bars=200, seed=11).to_csv(csv_path, index=False)
 
     train_dl, val_dl, test_dl = load_data(
         [str(csv_path)], cfg, preprocessed_dir=str(tmp_path / 'prep')
@@ -358,7 +351,7 @@ def test_train_model_and_standalone_checkpoint_evaluation_match(tmp_path):
         checkpoint_path=str(ckpt_path),
     )
     assert math.isfinite(test_acc)
-    torch.save(trained_model.state_dict(), ckpt_path)
+    save_checkpoint(str(ckpt_path), trained_model, cfg, get_preprocessor(train_dl))
 
     train_targets = extract_targets(train_dl)
     direct_metrics = evaluate_model(trained_model, test_dl, cfg, train_targets=train_targets)

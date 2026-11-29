@@ -63,7 +63,8 @@ def fetch_data_from_yfinance(symbol, resolution, from_date, to_date, directory):
         data['Upper_Band'], data['Lower_Band'] = calculate_bollinger_bands(data)
         data['Bollinger_Width'] = data['Upper_Band'] - data['Lower_Band']
         data['RSI'] = calculate_rsi(data)
-        data.fillna(method='bfill', inplace=True)
+        # No back-fill: leading indicator NaNs stay NaN (back-filling leaks future values).
+        # Model inputs are recomputed by data.features.build_feature_frame, which drops warm-up rows.
 
         print("Data retrieved successfully")
         data.reset_index(inplace=True)

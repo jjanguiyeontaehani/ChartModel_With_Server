@@ -1,162 +1,84 @@
 import argparse
-import csv
 import glob
 import time
 import os
 import sys
+from collections import namedtuple
+
 import numpy as np
 import pandas as pd
 import torch
-from torch.utils.data import Dataset, DataLoader
-from collections import namedtuple
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
+from data.features import FeaturePreprocessor, log_returns_to_prices, prepare_inference_window
+from model.checkpoint import load_checkpoint, load_weights_into
 from model.config.config import ModelConfig
-from model.transformer import TransformerModel
-from data.fetch_data import fetch_data
+from model.transformer import precompute_freqs_cis
 
 
-def load_model(model, model_path):
-    state_dict = torch.load(model_path)
-    # Checkpoints saved before the layer-sharing fix store one shared layer under "layer.*".
-    # The current model has independent layers ("layers.{i}.*") and fixed RoPE/optimizer
-    # steps, so those old checkpoints are incompatible and must be retrained.
-    if any(k.startswith('layer.') for k in state_dict):
-        raise RuntimeError(
-            f"Incompatible legacy checkpoint: {model_path} uses the old shared-layer format "
-            "('layer.*' keys). Retrain the model with the current code."
-        )
-    model.load_state_dict(state_dict)
+def load_model(model, model_path, config: ModelConfig | None = None):
+    """Load v2 checkpoint weights into ``model`` (legacy bare state_dicts are rejected).
+
+    Prefer :func:`model.checkpoint.load_checkpoint`, which also returns the saved config and the
+    train-fitted preprocessor needed for inference.
+    """
+    return load_weights_into(model, model_path, config)
+
+
+def predict_log_returns(model, x, preprocessor: FeaturePreprocessor, config: ModelConfig) -> np.ndarray:
+    """Model input ``(1, W, F)`` -> de-normalized log returns ``(max(future_offset),)``."""
     model.eval()
-    return model
-
-class DatasetForPrediction(Dataset):
-    def __init__(self, data, config):
-        self.config = config
-        self.all_cols = config.all_cols
-        self.feature_cols = config.feature_cols
-        self.target_cols = config.target_cols
-        self.target_val_idx = config.all_cols.index(config.target_cols[0])
-        self.window_size = config.window_size
-        self.future_offset = config.future_offset
-
-        self.np = data
-
-        self.index = pd.to_datetime(self.np[:, 0], unit='s')
-        
-        self.samples = self._build_samples()
-
-    def _build_samples(self):
-        samples = []
-        
-        last_valid_start_index = len(self.np) - self.window_size - max(self.future_offset)
-        
-        if last_valid_start_index >= 0:
-            start = last_valid_start_index
-            val_range = np.arange(start, start + self.window_size)
-            
-            samples.append(val_range)
-
-        return samples
-
-    def __len__(self):
-        return len(self.samples)
-
-    def __getitem__(self, idx):
-        indices = self.samples[idx]
-
-        exclude_indices = []
-        for i, col in enumerate(self.target_cols):
-            if i != 0:
-                exclude_indices.append(self.all_cols.index(col))
-
-        data = self.np[indices, 1:]
-        data = np.delete(data, exclude_indices, axis=1)
-
-        data_tensor = torch.from_numpy(data)
-        
-        norm_val = data_tensor[-1, self.target_val_idx].item()
-        
-        data_tensor = torch.cat([data_tensor, data_tensor[:, self.target_val_idx].unsqueeze(1) / norm_val], dim=1)
-
-        return data_tensor, torch.tensor(norm_val, dtype=torch.float32)
-    
-
-def dataloader_for_prediction(df, config):
-
-    if df.empty:
-        raise ValueError("No data found in the provided DataFrame")
-
-    all_cols_manual = config.feature_cols.copy()
-    for col in config.target_cols:
-        if col not in all_cols_manual:
-            all_cols_manual.append(col)
-        
-
-    df['Date'] = pd.to_datetime(df['Date']).astype(int) / 10**9 # Convert to UNIX timestamp (float)
-    numpyData = df.sort_values(by='Date').to_numpy(dtype=np.float32)
-
-    dataset = DatasetForPrediction(numpyData, config)
-    dataloader = DataLoader(dataset, batch_size=1, shuffle=False)
-    return dataloader
-
-
-def predict(model, dataloader, freqs_cis):
-    config = ModelConfig()
+    freqs_cis = precompute_freqs_cis(config.window_size, config.dim_head, device=config.device)
     with torch.no_grad():
-        for batch, norm_val in dataloader:
-            input = batch.to(config.device, dtype=torch.float32)
-            norm_val = norm_val.to(config.device, dtype=torch.float32)
+        inp = torch.as_tensor(x, dtype=torch.float32, device=config.device)
+        out = model(inp, freqs_cis=freqs_cis)
+    return preprocessor.denormalize_targets(out[0].cpu().numpy())
 
-            out_prices = model(input, freqs_cis=freqs_cis)
-            out_prices = out_prices * norm_val
-            predicted = out_prices.squeeze(-1).cpu().numpy()
 
-    return predicted
+def predict_prices(model, df: pd.DataFrame, config: ModelConfig, preprocessor: FeaturePreprocessor) -> dict:
+    """Predict future close prices for horizons 1..max(future_offset) from a raw OHLCV DataFrame.
+
+    ``df`` may be CSV-, yfinance- or DB-shaped; it goes through the same shared preprocessing as
+    training (``data.features.build_feature_frame``) and uses the LATEST ``window_size`` bars.
+    Returns ``{'prices', 'log_returns', 'last_close', 'last_date'}``.
+    """
+    if df is None or len(df) == 0:
+        raise ValueError("No data found in the provided DataFrame")
+    window = prepare_inference_window(df, config, preprocessor)
+    log_returns = predict_log_returns(model, window['input'], preprocessor, config)
+    return {
+        'prices': log_returns_to_prices(window['last_close'], log_returns),
+        'log_returns': log_returns,
+        'last_close': window['last_close'],
+        'last_date': window['last_date'],
+    }
 
 
 if __name__ == "__main__":
+    from data.fetch_data import fetch_data
+    from data.preprocess import read_csv_to_dataframe
 
+    parser = argparse.ArgumentParser(description="Predict future prices with a trained checkpoint.")
+    parser.add_argument('--ticker', type=str, default='GOOGL', help='Ticker symbol of the stock')
+    ticker = parser.parse_args().ticker
 
-    config = ModelConfig()
-    config.batch_size = 1
-
-    model = TransformerModel(config).to(config.device)
-
-    parser = argparse.ArgumentParser(description="Fetch and process financial data.")
-    parser.add_argument(
-        '--ticker',
-        type=str,
-        default='GOOGL',
-        help='Ticker symbol of the stock')
-    
-    config.ticker = parser.parse_args().ticker
-
-    model_path = f'model/trained/{config.ticker}*.pth'
-
-    model_files = glob.glob(model_path,recursive=True)
-    model_files.sort()
+    model_files = sorted(glob.glob(f'model/trained/{ticker}*.pth'))
     if not model_files:
-        raise FileNotFoundError(f"No model files found for {model_path}")
+        raise FileNotFoundError(f"No model files found for model/trained/{ticker}*.pth")
 
-    model = load_model(model, model_files[-1])
+    model, config, preprocessor = load_checkpoint(model_files[-1])
 
     args = namedtuple('Args', ['ticker', 'resolution', 'start_date', 'end_date'])(
-        ticker=config.ticker,
+        ticker=ticker,
         resolution='1h',
-        start_date=time.strftime('%Y-%m-%d', time.gmtime(time.time() - config.window_size* 24 * 60 * 60)), # window_size + buffer hours ago
+        start_date=time.strftime('%Y-%m-%d', time.gmtime(time.time() - config.window_size * 24 * 60 * 60)),
         end_date=time.strftime('%Y-%m-%d', time.gmtime()),
     )
-
     fetch_data(args)
 
-    file_path = f'data/raw/{config.ticker}_{args.resolution}_{args.start_date}_{args.end_date}.csv'
+    file_path = f'data/raw/{ticker}_{args.resolution}_{args.start_date}_{args.end_date}.csv'
     print(f"Using data file: {file_path}")
 
-    dataloader = dataloader_for_prediction(file_path, config)
-
-    freqs_cis = None
-
-    predictions = predict(model, dataloader, freqs_cis)
-    print(predictions)
+    result = predict_prices(model, read_csv_to_dataframe(file_path, config), config, preprocessor)
+    print(result['prices'])

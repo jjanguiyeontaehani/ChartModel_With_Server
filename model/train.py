@@ -2,7 +2,6 @@ import os
 import sys
 import time
 import math
-import csv
 import pandas as pd
 import numpy as np
 import torch
@@ -12,13 +11,14 @@ import torch.optim as optim
 from torch.utils.data import ConcatDataset, Dataset, DataLoader
 from functools import partial
 from torch.optim.lr_scheduler import ReduceLROnPlateau
-from torch.nn.utils.rnn import pad_sequence
 from torch.utils.tensorboard import SummaryWriter
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
 from model.config.config import ModelConfig
+from data.features import FeaturePreprocessor, log_return_targets, log_returns_to_ratios
 from data.preprocess import preprocessData, preprocess_chronological
+from model.checkpoint import save_checkpoint
 from model.evaluate import (
     append_run_log,
     collect_predictions,
@@ -26,113 +26,123 @@ from model.evaluate import (
     extract_targets,
     format_eval_summary,
 )
-from model.transformer import TransformerModel, precompute_freqs_cis, create_attention_mask
+from model.transformer import TransformerModel, precompute_freqs_cis
 
 config = ModelConfig()
 _USE_CONFIG_LOG_PATH = object()
 
 def collate_fn_global(batch, config):
-    x, y_price = zip(*batch)
+    x, y_norm, y_ratio, target_scale = zip(*batch)
 
-    x = pad_sequence(x, batch_first=True, padding_value=float(config.pad_token_id))
-    y_price = pad_sequence(y_price, batch_first=True, padding_value=float(config.pad_token_id))
-
-    is_positive = (y_price > 1).float()
-    input_tensors = x
-
-    attention_mask = create_attention_mask(x, float(config.pad_token_id))
+    x = torch.stack(x)
+    y_norm = torch.stack(y_norm)
+    y_ratio = torch.stack(y_ratio)
 
     return {
-        'input': input_tensors,
+        'input': x,
         'labels': {
-            'price': y_price,
+            # training target: log(close_{t+k}/close_t) / train_std_k  (k = 1..max(future_offset))
+            'target': y_norm,
+            # true future price ratio close_{t+k}/close_t, used by evaluation metrics/baselines
+            'price': y_ratio,
         },
-        'is_positive': is_positive,
-        'attention_mask': attention_mask
+        # per-horizon train std; collect_predictions uses it to turn outputs back into log returns
+        'target_scale': target_scale[0],
+        'is_positive': (y_ratio > 1).float(),
     }
 
+
 class PreprocessedDataset(Dataset):
-    def __init__(self, path, config):
+    """Windows over one symbol/split array ``[Date, *feature_cols, close]`` (unscaled features).
+
+    Features are scaled with the train-fitted ``preprocessor``; targets are log returns normalized
+    by the preprocessor's per-horizon train std. Sample ``s`` uses rows ``[s, s + window_size)``
+    and targets ``log(close[t+k] / close[t])`` with ``t = s + window_size - 1``.
+    """
+
+    def __init__(self, path, config, preprocessor: FeaturePreprocessor):
         self.config = config
-        self.all_cols = config.all_cols
-        self.feature_cols = config.feature_cols
-        self.target_cols = config.target_cols
-        self.target_val_idx = config.all_cols.index(config.target_cols[0])
         self.window_size = config.window_size
-        self.future_offset = config.future_offset
+        self.horizon = int(max(config.future_offset))
+        preprocessor.check_config(config)
+        self.preprocessor = preprocessor
         if isinstance(path, np.ndarray):
             self.path = None
-            self.np = path
+            arr = np.asarray(path, dtype=np.float64)
         else:
             self.path = path
-            self.np = np.load(path, mmap_mode='r')
+            arr = np.load(path)
 
-        self.index = pd.to_datetime(self.np[:, 0], unit='s')
-        
-        self.samples = self._build_samples()
-
-    def _build_samples(self):
-        samples = []
-
-        for start in range(len(self.np) - self.window_size - max(self.future_offset)):
-            val_range = np.arange(start, start + self.window_size)
-            
-            future_indices = np.arange(start + self.window_size, start + self.window_size + max(self.future_offset))
-            samples.append((val_range, future_indices))
-        return samples
+        n_feat = len(config.feature_cols)
+        if arr.ndim != 2 or arr.shape[1] != n_feat + 2:
+            raise ValueError(
+                f"Expected array with {n_feat + 2} columns [Date, *features, close], got {arr.shape}"
+            )
+        self.index = pd.to_datetime(arr[:, 0], unit='s')
+        self.features = preprocessor.transform_features(arr[:, 1:1 + n_feat])
+        self.close = arr[:, -1]
+        self.log_returns = log_return_targets(self.close, self.window_size, self.horizon)
+        self.targets_norm = preprocessor.normalize_targets(self.log_returns)
+        self.ratios = log_returns_to_ratios(self.log_returns).astype(np.float32)
+        self.target_scale = torch.tensor(preprocessor.target_std, dtype=torch.float32)
 
     def __len__(self):
-        return len(self.samples)
+        return len(self.log_returns)
 
     def __getitem__(self, idx):
-        indices, future_indices = self.samples[idx]
+        x = torch.from_numpy(self.features[idx:idx + self.window_size])
+        return (
+            x,
+            torch.from_numpy(self.targets_norm[idx]),
+            torch.from_numpy(self.ratios[idx]),
+            self.target_scale,
+        )
 
-        exclude_indices = []
-        for i, col in enumerate(self.target_cols):
-            if i != 0:
-                exclude_indices.append(self.all_cols.index(col))
 
-        data = self.np[indices, 1:]
-        data = np.delete(data, exclude_indices, axis=1)
+def get_preprocessor(dataloader) -> FeaturePreprocessor:
+    """Return the train-fitted preprocessor attached to a dataloader built by ``load_data``."""
+    prep = getattr(dataloader, 'preprocessor', None)
+    if prep is None:
+        ds = dataloader.dataset
+        ds = ds.datasets[0] if isinstance(ds, ConcatDataset) else ds
+        prep = ds.preprocessor
+    return prep
 
-        data_tensor = torch.from_numpy(data)
-        
-        norm_val = data_tensor[-1, self.target_val_idx].item()
-        
-        data_tensor = torch.cat([data_tensor, data_tensor[:, self.target_val_idx].unsqueeze(1) / norm_val], dim=1)
 
-        targets = []
-        for i, col in enumerate(self.all_cols):
-            if col in self.target_cols:
-                if i == self.target_val_idx:
-                    target_vals = self.np[future_indices, i + 1] / norm_val # +1 for exclude date
-                    targets.append(target_vals)
-                else:
-                    targets.append([self.np[indices[-1], i + 1]]) # +1 for exclude date
-        
-        targets = [torch.tensor(t, dtype=torch.float32) for t in targets]
-        target_price = targets[0]
+def _make_loader(dataset, config, collator, train: bool):
+    # Windows are independent samples, so only training batches are shuffled; validation/test
+    # stay in chronological order (prediction order == target order for evaluation/logging).
+    return DataLoader(
+        dataset,
+        batch_size=config.batch_size,
+        shuffle=train,
+        collate_fn=collator,
+        pin_memory=config.device != 'cpu',
+    )
 
-        return data_tensor, target_price
-    
-def load_data(paths, config, split_mode=None, pre_split=False, preprocessed_dir='data/preprocessed'):
+
+def load_data(paths, config, split_mode=None, pre_split=False, preprocessed_dir='data/preprocessed',
+              preprocessor: FeaturePreprocessor | None = None):
     """Build (train_dl, valid_dl, test_dl) for chronological or cross-symbol evaluation.
 
-    - ``split_mode='chronological'`` (default): each CSV in ``paths`` is split chronologically
-      by time with a purge/embargo gap of at least ``max(config.future_offset)`` bars, and
-      per-symbol datasets are combined via ``ConcatDataset`` so no window straddles symbols or
-      splits.
+    - ``split_mode='chronological'`` (default): features are built per symbol CSV (warm-up rows
+      dropped), then each symbol is split chronologically by time with a purge/embargo gap of at
+      least ``max(config.future_offset)`` bars, and per-symbol datasets are combined via
+      ``ConcatDataset`` so no window straddles symbols or splits.
     - ``split_mode='cross_symbol'``: legacy cross-symbol generalization mode expecting 3 CSV
       paths ``[train_path, valid_path, test_path]``.
-    - ``pre_split=True``: treats 3 CSV paths as already-split train/valid/test files (used by
-      ``web_app/services/tasks.py`` after chronological DataFrame splitting).
+    - ``pre_split=True``: treats 3 CSV paths as already-split train/valid/test files (each file
+      loses its own warm-up rows).
+
+    The ``FeaturePreprocessor`` (feature z-score + per-horizon target std) is fitted on the train
+    split arrays only, unless an already-fitted ``preprocessor`` (e.g. from a checkpoint) is given,
+    in which case it is reused as-is. It is attached to every returned loader as ``.preprocessor``.
     """
     mode = split_mode or config.split_mode
     if mode not in ('chronological', 'cross_symbol'):
         raise ValueError(f"Unsupported split_mode={mode!r}; expected 'chronological' or 'cross_symbol'")
 
     collator = partial(collate_fn_global, config=config)
-    pin_memory = config.device != 'cpu'
 
     if pre_split or mode == 'cross_symbol':
         if len(paths) != 3:
@@ -141,37 +151,23 @@ def load_data(paths, config, split_mode=None, pre_split=False, preprocessed_dir=
                 f"split_mode={mode!r}, got {len(paths)}"
             )
         npy_paths = preprocessData(paths, config, preprocessed_dir=preprocessed_dir)
-        dataloaders = []
-        for npy_path in npy_paths:
-            dataset = PreprocessedDataset(npy_path, config)
-            dataloaders.append(
-                DataLoader(
-                    dataset,
-                    batch_size=config.batch_size,
-                    shuffle=False,
-                    collate_fn=collator,
-                    pin_memory=pin_memory,
-                )
-            )
-        return tuple(dataloaders)
+        split_arrays = [[np.load(p)] for p in npy_paths]
+    else:
+        if not paths:
+            raise ValueError("paths must contain at least one symbol CSV in chronological split mode")
+        sym_npy_tuples = preprocess_chronological(paths, config, preprocessed_dir=preprocessed_dir)
+        split_arrays = [[np.load(sym[i]) for sym in sym_npy_tuples] for i in range(3)]
 
-    if not paths:
-        raise ValueError("paths must contain at least one symbol CSV in chronological split mode")
+    if preprocessor is None:
+        preprocessor = FeaturePreprocessor.fit(split_arrays[0], config)  # train split rows only
 
-    sym_npy_tuples = preprocess_chronological(paths, config, preprocessed_dir=preprocessed_dir)
     dataloaders = []
-    for split_idx in range(3):
-        datasets = [PreprocessedDataset(sym_paths[split_idx], config) for sym_paths in sym_npy_tuples]
+    for split_idx, arrays in enumerate(split_arrays):
+        datasets = [PreprocessedDataset(arr, config, preprocessor) for arr in arrays]
         combined = datasets[0] if len(datasets) == 1 else ConcatDataset(datasets)
-        dataloaders.append(
-            DataLoader(
-                combined,
-                batch_size=config.batch_size,
-                shuffle=False,
-                collate_fn=collator,
-                pin_memory=pin_memory,
-            )
-        )
+        dl = _make_loader(combined, config, collator, train=(split_idx == 0))
+        dl.preprocessor = preprocessor
+        dataloaders.append(dl)
 
     train_dl, valid_dl, test_dl = dataloaders
     return train_dl, valid_dl, test_dl
@@ -185,7 +181,7 @@ def train_one_epoch(model, train_dataloader, optimizer, freqs_cis, config):
     for batch in train_dataloader:
         input = batch['input'].to(config.device, dtype=torch.float32)
         labels = batch['labels']
-        labels['price'] = labels['price'].to(config.device, dtype=torch.float32)
+        targets = labels['target'].to(config.device, dtype=torch.float32)
 
         # attention_mask is intentionally not passed (bidirectional attention inside the window):
         # - every sample is exactly window_size long, so pad_sequence never pads and the padding
@@ -195,10 +191,12 @@ def train_one_epoch(model, train_dataloader, optimizer, freqs_cis, config):
         # - validate_model and predict.py also run without a mask, so adding a causal mask here
         #   only would create a train/inference mismatch.
         optimizer.zero_grad()
-        out_prices = model(input, freqs_cis=freqs_cis)
+        # Plain linear head predicts std-normalized log returns for horizons 1..max(offset);
+        # dividing by the per-horizon train std equalizes the loss scale across horizons.
+        out = model(input, freqs_cis=freqs_cis)
         loss = F.mse_loss(
-            out_prices.view(-1),
-            labels['price'].view(-1),
+            out.reshape(-1),
+            targets.reshape(-1),
             reduction='mean'
         )
 
@@ -404,9 +402,8 @@ if __name__ == "__main__":
         checkpoint_path=model_save_path,
     )
 
-    # save model
-    os.makedirs("model/trained", exist_ok=True)
-    torch.save(trained_model.state_dict(), model_save_path)
+    # save self-describing checkpoint (weights + config + feature list + train-only scaler)
+    save_checkpoint(model_save_path, trained_model, config, get_preprocessor(train_dataloader))
     print(f"Model saved to {model_save_path}")
 
     writer.close()

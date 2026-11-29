@@ -13,8 +13,8 @@ def _random_batches(cfg, n_batches=2, batch_size=4):
     for _ in range(n_batches):
         batches.append({
             'input': torch.randn(batch_size, cfg.window_size, cfg.input_size, generator=g),
-            # targets are price ratios around 1.0 (inside the model's 0.3..2.0 clamp)
-            'labels': {'price': 1.0 + 0.05 * torch.randn(batch_size, max(cfg.future_offset), generator=g)},
+            # targets are std-normalized log returns (plain linear head, no clamp)
+            'labels': {'target': torch.randn(batch_size, max(cfg.future_offset), generator=g)},
         })
     return batches
 
@@ -61,7 +61,7 @@ def test_gradients_do_not_accumulate_across_batches(tiny_config):
     model.zero_grad()
     last = _random_batches(cfg, n_batches=2)[-1]
     out = model(last['input'], freqs_cis=freqs_cis)
-    loss = torch.nn.functional.mse_loss(out.view(-1), last['labels']['price'].view(-1))
+    loss = torch.nn.functional.mse_loss(out.view(-1), last['labels']['target'].view(-1))
     loss.backward()
     torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
 

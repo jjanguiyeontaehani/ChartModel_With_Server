@@ -187,12 +187,10 @@ class TransformerModel(nn.Module):
 
         x = self.norm(x)
         last_hidden = x[:, -1, :]
-        log_return = self.output_projection(last_hidden).squeeze(-1)
-
-        predicted_prices = torch.exp(log_return)
-        predicted_prices = torch.clamp(predicted_prices, min=0.3, max=2.0)
-
-        return predicted_prices
+        # Plain linear head: (batch, max(future_offset)) std-normalized log returns
+        # log(close_{t+k} / close_t) / train_std_k for k = 1..max(future_offset).
+        # No exp/clamp: convert back with data.features (log_returns_to_ratios / _to_prices).
+        return self.output_projection(last_hidden)
 
 def create_attention_mask(input, pad_token_id=0):
     B, T, D = input.shape

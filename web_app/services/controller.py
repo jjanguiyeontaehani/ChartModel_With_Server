@@ -14,6 +14,7 @@ from repositories.models import Stock, StockData, ModelStatus
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
 from model.config.config import ModelConfig
+from model.checkpoint import save_checkpoint
 
 
 def fetch_stock_data(symbol, resolution, from_date, to_date):
@@ -23,8 +24,9 @@ def fetch_stock_data(symbol, resolution, from_date, to_date):
         return pd.DataFrame()
 
     data = add_technical_indicators(data)
-
-    data.bfill(inplace=True)
+    # No bfill: leading indicator NaNs stay NaN (bfill leaked future values into early rows).
+    # Training/prediction recompute features via data.features.build_feature_frame, which drops
+    # the warm-up rows instead.
 
     data = set_data_index_and_format(data, resolution)
 
@@ -134,8 +136,7 @@ def retrieve_stock_data_from_db(symbol, from_date, to_date, resolution='1h'):
     if not df.empty:
         df.set_index('Datetime', inplace=True)
     df = add_technical_indicators(df)
-
-    df.fillna(method='bfill', inplace=True)
+    # No bfill (lookahead); see fetch_stock_data.
 
     df = set_data_index_and_format(df, resolution)
     
@@ -170,7 +171,7 @@ def retrieve_stock_list_from_db():
 
 
 def train_model(train_file_paths, model_save_path, config: ModelConfig, pre_split: bool = False):
-    from model.train import train_model, load_data
+    from model.train import train_model, load_data, get_preprocessor
     from model.transformer import TransformerModel
     from torch.utils.tensorboard import SummaryWriter
 
@@ -206,8 +207,8 @@ def train_model(train_file_paths, model_save_path, config: ModelConfig, pre_spli
         checkpoint_path=model_save_path,
     )
 
-    os.makedirs("model/trained", exist_ok=True)
-    torch.save(trained_model.state_dict(), model_save_path)
+    # self-describing checkpoint: weights + config + feature list + train-only scaler
+    save_checkpoint(model_save_path, trained_model, config, get_preprocessor(train_dataloader))
 
     writer.close()
 
